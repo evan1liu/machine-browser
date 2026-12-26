@@ -32,7 +32,9 @@ from mc.state import (
 )
 
 
-def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[bytes, dict, Program]:
+def _assemble_browser(
+    bin_size_val: int = 0, has_tls: bool = True, strip: bool = False
+) -> tuple[bytes, dict, Program]:
     p = Program()
     emit_runtime(p, entry_fn="browser_main")
     if has_tls:
@@ -51,7 +53,9 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
     s_flg_ppm   = p.cstr("--dump-ppm")
     s_flg_res   = p.cstr("--resolve")
     s_flg_tls   = p.cstr("--tls-info")
+    s_flg_ver   = p.cstr("--version")
     s_flg_help  = p.cstr("--help")
+    s_version   = p.cstr("AArch64-MachineBrowser 1.0 (static ELF64, 0 shared libs, pure ARMv8-A machine code)\n")
     s_usage     = p.cstr(
         "AArch64 Pure Machine-Code Web Browser (Zero libc / Zero OpenSSL / Zero Xlib)\n"
         "Usage:\n"
@@ -61,6 +65,7 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
         "  ./browser --dump-http <url>           Fetch raw HTTP/HTTPS body to stdout\n"
         "  ./browser --tls-info <host>           Run live TLS 1.3 handshake & parse X.509 cert\n"
         "  ./browser --resolve <base> <href>     Resolve relative URL\n"
+        "  ./browser --version                   Print version info\n"
     )
     s_ti_hdr    = p.cstr("TLS 1.3 Pure AArch64 Handshake: OK\nCipher:    TLS_CHACHA20_POLY1305_SHA256 (0x1303)\nKeyExch:   X25519 (Curve25519 RFC 7748)\nHost:      ")
     s_ti_ms     = p.cstr("\nHandshake: ")
@@ -95,8 +100,15 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
 
         # --help
         p.mov(X0, X21); p.adr(X1, s_flg_help); p.bl("strcmp")
-        p.cbnz(X0, ".chk_res")
+        p.cbnz(X0, ".chk_ver")
         p.mov_imm(X0, 1); p.adr(X1, s_usage); p.bl("write_cstr")
+        p.mov_imm(X0, 0); p.b(".done")
+
+        # --version
+        p.label(".chk_ver")
+        p.mov(X0, X21); p.adr(X1, s_flg_ver); p.bl("strcmp")
+        p.cbnz(X0, ".chk_res")
+        p.mov_imm(X0, 1); p.adr(X1, s_version); p.bl("write_cstr")
         p.mov_imm(X0, 0); p.b(".done")
 
         # --resolve <base> <href>
@@ -251,17 +263,17 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
         p.label(".done")
         p.epilogue([X19, X20, X21, X22, X23, X24])
 
-    elf, info = p.build(entry="_start", include_sections=True, include_symbols=True)
+    elf, info = p.build(entry="_start", include_sections=not strip, include_symbols=not strip)
     return elf, info, p
 
 
-def build_browser(has_tls: bool = True) -> tuple[bytes, dict, Program]:
+def build_browser(has_tls: bool = True, strip: bool = False) -> tuple[bytes, dict, Program]:
     """Two-pass build so the status bar displays the exact final ELF64 byte count."""
-    elf1, info1, _ = _assemble_browser(bin_size_val=0x12345, has_tls=has_tls)
+    elf1, info1, _ = _assemble_browser(bin_size_val=0x12345, has_tls=has_tls, strip=strip)
     # Use exact size from pass 1; iterate until fixed point (at most 2 passes)
     size = len(elf1)
     for _ in range(3):
-        elf, info, prog = _assemble_browser(bin_size_val=size, has_tls=has_tls)
+        elf, info, prog = _assemble_browser(bin_size_val=size, has_tls=has_tls, strip=strip)
         if len(elf) == size:
             return elf, info, prog
         size = len(elf)
@@ -287,5 +299,7 @@ def write_outputs(elf: bytes, info: dict, prog: Program, out_path: str | None = 
 
 
 if __name__ == "__main__":
-    elf, info, prog = build_browser(has_tls=True)
-    write_outputs(elf, info, prog)
+    strip_mode = "--strip" in sys.argv
+    out_p = os.path.join(ROOT, "browser.stripped") if strip_mode else None
+    elf, info, prog = build_browser(has_tls=True, strip=strip_mode)
+    write_outputs(elf, info, prog, out_path=out_p)

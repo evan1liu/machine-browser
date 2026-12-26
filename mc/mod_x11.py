@@ -28,15 +28,19 @@ from .syscalls import (
 from .state import (
     ST_WIN_W, ST_WIN_H, ST_DOC_HEIGHT, ST_SCROLL_Y, ST_LINK_CNT,
     ST_HOVER_LINK, ST_URL_EDITING, ST_URL_EDIT_LEN, ST_HIST_CNT, ST_HIST_POS,
+    ST_FIND_MODE, ST_FIND_LEN, ST_FIND_MATCHES, ST_FIND_CUR, FIND_Q_OFF,
     ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
-    ST_URL_SCHEME, ST_LOAD_MS,
+    ST_URL_SCHEME, ST_LOAD_MS, ST_DRAW_CNT,
     ST_X11_FD, ST_X11_RID_BASE, ST_X11_RID_MASK, ST_X11_ROOT_WIN,
     ST_X11_ROOT_VIS, ST_X11_WIN_ID, ST_X11_GC_ID, ST_X11_DEPTH, ST_X11_RUNNING,
-    ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_SCRATCH, ST_PTR_HISTORY,
-    ST_PTR_LINKS, ST_PTR_FB, ST_PTR_HTTP_BODY,
+    ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_STATUS, ST_PTR_SCRATCH, ST_PTR_HISTORY,
+    ST_PTR_LINKS, ST_PTR_DRAW_CMDS, ST_PTR_FB, ST_PTR_HTTP_BODY,
     CAP_HISTORY, HIST_ENTRY_SIZE, CHROME_TOP_H, CHROME_BOT_H,
 )
-from .mod_html import LINK_OFF_X, LINK_OFF_Y, LINK_OFF_W, LINK_OFF_H, LINK_OFF_HREF
+from .mod_html import (
+    LINK_OFF_X, LINK_OFF_Y, LINK_OFF_W, LINK_OFF_H, LINK_OFF_HREF,
+    CMD_TEXT, CMD_OFF_TYPE, CMD_OFF_Y, CMD_OFF_PTR, CMD_OFF_LEN,
+)
 
 
 def emit_x11(p: Program) -> None:
@@ -84,14 +88,16 @@ def emit_x11(p: Program) -> None:
         "<li><b>Click</b> any blue link</li>"
         "<li><b>Arrows / Wheel</b> scroll</li>"
         "<li><b>l</b> focus URL bar</li>"
+        "<li><b>/ / n</b> find in page</li>"
         "<li><b>&lt; / &gt; / R</b> history &amp; reload</li>"
         "<li><b>q / Esc</b> exit cleanly</li>"
         "</ul></div>"
         "</div>"
         "<div class='js'><h2>Live Pure AArch64 JavaScript VM</h2>"
         "<script>"
+        "function fact(n){if(n<=1){return 1;}return n*fact(n-1);}"
         "var s=0; for(var i=1;i<=64;i++){s+=i;}"
-        "document.write('<p>Pure ARMv8-A JS runtime active! Sum(1..64) = <code>'+s+'</code> | Flexbox multi-column layout + TLS 1.3 + PNG/BMP + X11 wire protocol all running natively in &lt;60 KB.</p>');"
+        "document.write('<p>Pure ARMv8-A JS runtime active! Recursive <code>fact(6) = '+fact(6)+'</code> | Loop <code>Sum(1..64) = '+s+'</code> | TLS 1.3 + X.509 + GZIP + PNG/BMP + Flexbox + X11 wire protocol all running natively in &lt;64 KB.</p>');"
         "</script></div>"
         "</body></html>"
     )
@@ -140,6 +146,8 @@ def emit_x11(p: Program) -> None:
         p.label(".do_fetch")
         p.mov_imm(X0, -1); p.str(X0, STATE, ST_HOVER_LINK)
         p.str(XZR, STATE, ST_URL_EDITING)
+        p.str(XZR, STATE, ST_FIND_MODE)
+        p.str(XZR, STATE, ST_FIND_LEN)
 
         # Built-in `about:home` interactive start page (zero network round-trip!)
         p.mov(X0, X21); p.adr(X1, s_home_url); p.bl("strcmp")
@@ -217,6 +225,63 @@ def emit_x11(p: Program) -> None:
         p.label(".none")
         p.mov_imm(X0, -1)
         p.ret()
+
+    # ==================================================================
+    # _x11_find_jump(target_idx=X0): Counts all CMD_TEXT matches for Find query,
+    # updates ST_FIND_MATCHES & ST_FIND_CUR, and scrolls smoothly to match `target_idx`!
+    # ==================================================================
+    with p.func("_x11_find_jump"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25])
+        p.mov(X19, X0)                 # target match index
+        p.ldr(X20, STATE, ST_FIND_LEN)
+        p.str(XZR, STATE, ST_FIND_MATCHES)
+        p.str(XZR, STATE, ST_FIND_CUR)
+        p.cbz(X20, ".done")
+
+        p.ldr(X21, STATE, ST_PTR_DRAW_CMDS)
+        p.ldr(X22, STATE, ST_DRAW_CNT)
+        p.mov_imm(X23, 0)              # cmd idx
+        p.mov_imm(X24, 0)              # match count
+        p.mov_imm(X25, -1)             # target_y (-1 if not found yet)
+
+        p.label(".loop")
+        p.cmp(X23, X22); p.bhs(".finish")
+        p.add(X9, X21, X23, "lsl", 6)
+        p.ldr(W0, X9, CMD_OFF_TYPE)
+        p.cmp_imm(W0, CMD_TEXT); p.bne(".next")
+        p.ldr(X0, X9, CMD_OFF_PTR)
+        p.ldr(W1, X9, CMD_OFF_LEN)
+        p.ldr(X2, STATE, ST_PTR_STATUS); p.add_imm(X2, X2, FIND_Q_OFF)
+        p.mov(X3, X20)
+        p.bl("find_substr_ci")
+        p.cmp_imm(X0, 0); p.blt(".next")
+        # Match found! If this is target_idx (or first match fallback), record doc_y!
+        p.add(X9, X21, X23, "lsl", 6)
+        p.ldrsw(X10, X9, CMD_OFF_Y)
+        p.cmp(X24, X19); p.beq(".rec_y")
+        p.cmp_imm(X25, 0); p.bge(".inc_cnt")
+        p.label(".rec_y")
+        p.mov(X25, X10)
+        p.label(".inc_cnt")
+        p.add_imm(X24, X24, 1)
+        p.label(".next")
+        p.add_imm(X23, X23, 1); p.b(".loop")
+
+        p.label(".finish")
+        p.str(X24, STATE, ST_FIND_MATCHES)
+        p.cbz(X24, ".done")
+        # Clamp target_idx to 0..matches-1
+        p.cmp(X19, X24); p.csel(X19, XZR, X19, "hs")
+        p.str(X19, STATE, ST_FIND_CUR)
+        p.cmp_imm(X25, 0); p.blt(".done")
+        # Scroll so match sits nicely ~120px below top chrome!
+        p.sub_imm(X0, X25, 120)
+        p.ldr(X1, STATE, ST_SCROLL_Y)
+        p.sub(X0, X0, X1)
+        p.bl("_x11_scroll_by")
+
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25])
 
     # ==================================================================
     # _x11_scroll_by(delta=X0) -> updates ST_SCROLL_Y clamped to [0 .. max_scroll], re-renders & presents
@@ -709,9 +774,14 @@ def emit_x11(p: Program) -> None:
         p.ldr(X0, STATE, ST_URL_EDITING)
         p.cbnz(X0, ".key_url_edit")
 
+        p.ldr(X0, STATE, ST_FIND_MODE)
+        p.cmp_imm(X0, 1); p.beq(".key_find_edit")
+
         # Normal browsing shortcuts
-        p.cmp_imm(W20, 9);   p.beq(".quit")          # Escape
+        p.cmp_imm(W20, 9);   p.beq(".k_esc")         # Escape (clear find or quit)
         p.cmp_imm(W20, 24);  p.beq(".quit")          # q
+        p.cmp_imm(W20, 61);  p.beq(".k_find_start")  # / -> interactive Find-in-Page!
+        p.cmp_imm(W20, 57);  p.beq(".k_find_next")   # n -> next Find match!
         p.cmp_imm(W20, 116); p.beq(".k_down")        # Down arrow
         p.cmp_imm(W20, 44);  p.beq(".k_down")        # j
         p.cmp_imm(W20, 111); p.beq(".k_up")          # Up arrow
@@ -741,6 +811,70 @@ def emit_x11(p: Program) -> None:
         p.mov_imm(X0, -999999); p.bl("_x11_scroll_by"); p.b(".ev_loop")
         p.label(".k_end")
         p.mov_imm(X0, 999999); p.bl("_x11_scroll_by"); p.b(".ev_loop")
+
+        p.label(".k_esc")
+        p.ldr(X0, STATE, ST_FIND_MODE)
+        p.cbz(X0, ".quit")
+        p.str(XZR, STATE, ST_FIND_MODE)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        p.label(".k_find_start")
+        p.mov_imm(X0, 1); p.str(X0, STATE, ST_FIND_MODE)
+        p.str(XZR, STATE, ST_FIND_LEN)
+        p.str(XZR, STATE, ST_FIND_MATCHES)
+        p.str(XZR, STATE, ST_FIND_CUR)
+        p.ldr(X0, STATE, ST_PTR_STATUS); p.strb(WZR, X0, FIND_Q_OFF)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        p.label(".k_find_next")
+        p.ldr(X0, STATE, ST_FIND_MODE)
+        p.cmp_imm(X0, 2); p.bne(".ev_loop")
+        p.ldr(X1, STATE, ST_FIND_MATCHES)
+        p.cbz(X1, ".ev_loop")
+        p.ldr(X0, STATE, ST_FIND_CUR)
+        p.add_imm(X0, X0, 1)
+        p.cmp(X0, X1); p.csel(X0, XZR, X0, "hs")
+        p.bl("_x11_find_jump")
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        # Interactive Find-in-Page typing mode!
+        p.label(".key_find_edit")
+        p.cmp_imm(W20, 9); p.bne(".kf_ret")          # Escape -> cancel find
+        p.str(XZR, STATE, ST_FIND_MODE)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        p.label(".kf_ret")
+        p.cmp_imm(W20, 36); p.bne(".kf_bs")          # Return -> highlight & jump to first match!
+        p.mov_imm(X0, 2); p.str(X0, STATE, ST_FIND_MODE)
+        p.mov_imm(X0, 0); p.bl("_x11_find_jump")
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        p.label(".kf_bs")
+        p.cmp_imm(W20, 22); p.bne(".kf_char")        # BackSpace
+        p.ldr(X9, STATE, ST_FIND_LEN)
+        p.cbz(X9, ".ev_loop")
+        p.sub_imm(X9, X9, 1); p.str(X9, STATE, ST_FIND_LEN)
+        p.ldr(X10, STATE, ST_PTR_STATUS); p.add_imm(X10, X10, FIND_Q_OFF)
+        p.strb_reg(WZR, X10, X9)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        p.label(".kf_char")
+        p.cmp_imm(W20, 128); p.bhs(".ev_loop")
+        p.tst_imm(W21, 1); p.bne(".kf_sh")
+        p.adr(X9, lbl_km_norm); p.b(".kf_lu")
+        p.label(".kf_sh")
+        p.adr(X9, lbl_km_shift)
+        p.label(".kf_lu")
+        p.ldrb_reg(W0, X9, X20)
+        p.cbz(W0, ".ev_loop")
+        p.ldr(X10, STATE, ST_FIND_LEN)
+        p.cmp_imm(X10, 48); p.bhs(".ev_loop")
+        p.ldr(X11, STATE, ST_PTR_STATUS); p.add_imm(X11, X11, FIND_Q_OFF)
+        p.strb_reg(W0, X11, X10)
+        p.add_imm(X10, X10, 1)
+        p.strb_reg(WZR, X11, X10)
+        p.str(X10, STATE, ST_FIND_LEN)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
 
         # URL bar typing mode!
         p.label(".key_url_edit")

@@ -23,6 +23,7 @@ from .state import (
     ST_HTTP_STATUS, ST_HTTP_GZIP, ST_IS_HTTPS, ST_URL_SCHEME, ST_DOC_HEIGHT, ST_SCROLL_Y,
     ST_DRAW_CNT, ST_LINK_CNT, ST_TITLE_LEN, ST_PAGE_BG,
     ST_HOVER_LINK, ST_URL_EDITING, ST_URL_EDIT_LEN,
+    ST_FIND_MODE, ST_FIND_LEN, ST_FIND_MATCHES, ST_FIND_CUR, FIND_Q_OFF,
     ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_TITLE, ST_PTR_STATUS,
     ST_PTR_SCRATCH, ST_PTR_TLS, ST_PTR_DRAW_CMDS, ST_PTR_LINKS, ST_PTR_FB,
     CHROME_TOP_H, CHROME_BOT_H,
@@ -84,9 +85,38 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
     s_sb_tls_e = p.cstr("] | ")
     s_sb_gzip  = p.cstr("GZIP | ")
     s_sb_sep   = p.cstr(" - ")
+    s_find_p   = p.cstr("Find: ")
+    s_find_q1  = p.cstr('Find "')
+    s_find_q2  = p.cstr('": ')
+    s_find_sl  = p.cstr("/")
+    s_find_m   = p.cstr(" matches (n=next, Esc=clear)")
+    s_find_z   = p.cstr("0 matches (Esc=clear)")
     s_ppm_p6   = p.cstr("P6\n")
     s_ppm_sp   = p.cstr(" ")
     s_ppm_max  = p.cstr("\n255\n")
+
+    # ==================================================================
+    # find_substr_ci(hay=X0, hlen=X1, needle=X2, nlen=X3) -> X0: offset >= 0 or -1
+    # Case-insensitive substring search in pure AArch64 machine code!
+    # ==================================================================
+    with p.func("find_substr_ci"):
+        p.prologue([X19, X20, X21, X22, X23])
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2); p.mov(X22, X3)
+        p.cbz(X22, ".nf")
+        p.cmp(X20, X22); p.blo(".nf")
+        p.sub(X23, X20, X22)           # max start offset (inclusive)
+        p.mov_imm(X20, 0)              # i = 0..X23
+        p.label(".loop")
+        p.cmp(X20, X23); p.bhi(".nf")
+        p.add(X0, X19, X20); p.mov(X1, X21); p.mov(X2, X22); p.bl("memcasecmp")
+        p.cbz(X0, ".found")
+        p.add_imm(X20, X20, 1); p.b(".loop")
+        p.label(".found")
+        p.mov(X0, X20); p.b(".done")
+        p.label(".nf")
+        p.mov_imm(X0, -1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23])
 
     # ==================================================================
     # fb_fill_rect_clip(x=X0, y=X1, w=X2, h=X3, color=W4, cy0=X5, cy1=X6)
@@ -419,6 +449,50 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.ldr(W6, X26, CMD_OFF_FLAGS)
         p.mov_imm(X7, 1)               # clip to viewport
         p.bl("fb_draw_text_clip")
+
+        # Live Find-in-Page gold highlight pill over matching substrings!
+        p.ldr(X9, STATE, ST_FIND_MODE)
+        p.cbz(X9, ".cmd_next")
+        p.ldr(X10, STATE, ST_FIND_LEN)
+        p.cbz(X10, ".cmd_next")
+        p.mov_imm(X9, 0)               # search start offset inside text run
+        p.label(".find_hl_loop")
+        p.ldr(W11, X26, CMD_OFF_LEN)
+        p.cmp(X9, X11); p.bhs(".cmd_next")
+        p.ldr(X0, X26, CMD_OFF_PTR); p.add(X0, X0, X9)
+        p.sub(X1, X11, X9)
+        p.ldr(X2, STATE, ST_PTR_STATUS); p.add_imm(X2, X2, FIND_Q_OFF)
+        p.ldr(X3, STATE, ST_FIND_LEN)
+        p.str(X9, SP, 8)
+        p.bl("find_substr_ci")
+        p.ldr(X9, SP, 8)
+        p.cmp_imm(X0, 0); p.blt(".cmd_next")
+        p.add(X9, X9, X0)              # absolute char offset of match!
+        p.str(X9, SP, 8)
+        p.ldr(X10, STATE, ST_FIND_LEN)
+        p.ldr(W11, X26, CMD_OFF_CHARW)
+        p.ldrsw(X12, X26, CMD_OFF_X)
+        p.mul(X13, X9, X11); p.add(X12, X12, X13)  # hx
+        p.mul(X14, X10, X11)                       # hw
+        p.str(X12, SP, 16)
+        # Gold background pill (#FACC15)
+        p.sub_imm(X0, X12, 2); p.mov(X1, X27)
+        p.add_imm(X2, X14, 4); p.ldrsw(X3, X26, CMD_OFF_H)
+        p.mov_imm(W4, 0x00FACC15); p.mov_imm(X5, CHROME_TOP_H); p.mov(X6, X21)
+        p.bl("fb_fill_rect_clip")
+        # High-contrast dark bold text (#0F172A) on top of gold pill
+        p.ldr(X0, SP, 16); p.mov(X1, X27)
+        p.ldr(X9, SP, 8)
+        p.ldr(X2, X26, CMD_OFF_PTR); p.add(X2, X2, X9)
+        p.ldr(X3, STATE, ST_FIND_LEN)
+        p.mov_imm(W4, 0x000F172A)
+        p.ldr(W5, X26, CMD_OFF_CHARW)
+        p.ldr(W6, X26, CMD_OFF_FLAGS); p.orr_imm(W6, W6, FLG_BOLD)
+        p.mov_imm(X7, 1)
+        p.bl("fb_draw_text_clip")
+        p.ldr(X9, SP, 8); p.ldr(X10, STATE, ST_FIND_LEN); p.add(X9, X9, X10)
+        p.b(".find_hl_loop")
+
         p.b(".cmd_next")
 
         # Blit 32bpp decoded image (Stage 5 BMP/PNG!)
@@ -586,8 +660,36 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.mov_imm(X0, 0); p.add_imm(X1, X21, 1); p.mov(X2, X19); p.mov_imm(X3, CHROME_BOT_H - 1)
         p.mov_imm(W4, COL_CHROME_BG); p.mov_imm(X5, 0); p.mov(X6, X20); p.bl("fb_fill_rect_clip")
 
-        # Left status text: hovered link URL if hovering, else "HTTP <status> - <title>"
+        # Left status text: Find bar if active, else hovered link URL, else TLS/GZIP/HTTP status
         p.ldr(X25, STATE, ST_PTR_STATUS)
+        p.ldr(X9, STATE, ST_FIND_MODE)
+        p.cbz(X9, ".sb_chk_hover")
+        p.cmp_imm(X9, 1); p.bne(".sb_find_res")
+        # Typing query: "Find: <query>_"
+        p.mov(X0, X25); p.adr(X1, s_find_p); p.bl("strcpy_end")
+        p.add_imm(X1, X25, FIND_Q_OFF); p.bl("strcpy_end")
+        p.adr(X1, s_cursor); p.bl("strcpy_end")
+        p.mov_imm(W26, 0x00FACC15)
+        p.b(".sb_draw_left")
+
+        p.label(".sb_find_res")
+        # Active matches: `Find "<q>": <cur+1>/<total> matches (n=next, Esc=clear)`
+        p.mov(X0, X25); p.adr(X1, s_find_q1); p.bl("strcpy_end")
+        p.add_imm(X1, X25, FIND_Q_OFF); p.bl("strcpy_end")
+        p.adr(X1, s_find_q2); p.bl("strcpy_end"); p.mov(X27, X0)
+        p.ldr(X9, STATE, ST_FIND_MATCHES)
+        p.cbnz(X9, ".sb_fr_nz")
+        p.mov(X0, X27); p.adr(X1, s_find_z); p.bl("strcpy_end")
+        p.mov_imm(W26, 0x00FACC15); p.b(".sb_draw_left")
+        p.label(".sb_fr_nz")
+        p.mov(X0, X27); p.ldr(X1, STATE, ST_FIND_CUR); p.add_imm(X1, X1, 1); p.bl("itoa_u64")
+        p.add(X27, X27, X0)
+        p.mov(X0, X27); p.adr(X1, s_find_sl); p.bl("strcpy_end"); p.mov(X27, X0)
+        p.ldr(X1, STATE, ST_FIND_MATCHES); p.bl("itoa_u64"); p.add(X27, X27, X0)
+        p.mov(X0, X27); p.adr(X1, s_find_m); p.bl("strcpy_end")
+        p.mov_imm(W26, 0x00FACC15); p.b(".sb_draw_left")
+
+        p.label(".sb_chk_hover")
         p.ldr(X9, STATE, ST_HOVER_LINK)
         p.cmp_imm(X9, 0); p.blt(".sb_normal")
         p.ldr(X10, STATE, ST_PTR_LINKS)

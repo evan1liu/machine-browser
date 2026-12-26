@@ -78,6 +78,8 @@ ST_URL_EDIT_LEN    = 0x130
 ST_HIST_CNT        = 0x138
 ST_HIST_POS        = 0x140
 ST_IMG_POOL_POS    = 0x148
+ST_FIND_MODE       = 0x150  # 0=off, 1=typing query, 2=active highlight
+ST_FIND_LEN        = 0x158  # query byte length (stored at BUF_STATUS + FIND_Q_OFF)
 
 # X11 state
 ST_X11_FD          = 0x160
@@ -96,6 +98,9 @@ ST_X11_SHIFT       = 0x1C0  # shift modifier bit
 ST_X11_MAX_REQ     = 0x1C8
 ST_X11_WM_DELETE   = 0x1D0
 ST_X11_WM_PROTO    = 0x1D8
+ST_FIND_MATCHES    = 0x1E0  # total matching CMD_TEXT entries
+ST_FIND_CUR        = 0x1E8  # 0-based active match index
+FIND_Q_OFF         = 256    # byte offset inside BUF_STATUS (256..511) for Find query string
 
 # Pre-computed buffer base pointers (loaded via single LDR [STATE, #ST_PTR_*])
 ST_PTR_URL         = 0x200

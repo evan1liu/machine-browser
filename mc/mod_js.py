@@ -39,10 +39,18 @@ JVS_END        = 0x08  # ptr to script end
 JVS_VAR_CNT    = 0x10  # u64
 JVS_OUT_LEN    = 0x18  # u64 bytes written by document.write()
 JVS_STEPS      = 0x20  # u64 safety step budget remaining
-JVS_TMP1       = 0x40  # 320 B temp Value1 (+0=type, +8=ival, +16=sval[272])
-JVS_TMP2       = 0x180 # 320 B temp Value2
-JVS_TMP3       = 0x2C0 # 320 B temp Value3
-JVS_IDENT      = 0x400 # 64 B scratch ident
+JVS_FUNC_CNT   = 0x28  # u64 defined JS functions
+JVS_FRAME_BASE = 0x30  # u64 var_cnt floor for current lexical call frame
+JVS_RET_FLAG   = 0x38  # u64 1 when `return` was executed
+JVS_RET_VAL    = 0x40  # 304 B Value struct (+0=type, +8=ival, +16=sval[272])
+
+JS_FUNCS_BASE  = 0xAC00  # 16 functions * 64 bytes (0xAC00..0xAFFF)
+JF_SIZE        = 64
+JF_CAP         = 16
+JF_NAME        = 0x00  # char[24]
+JF_P1          = 0x18  # char[16]
+JF_P2          = 0x28  # char[16]
+JF_BODY        = 0x38  # u64 ptr to '{'
 
 JS_OUT_BASE    = 0xB000
 JS_OUT_CAP     = 12000
@@ -58,6 +66,8 @@ def emit_js(p: Program) -> None:
     k_else       = p.cstr("else")
     k_while      = p.cstr("while")
     k_for        = p.cstr("for")
+    k_function   = p.cstr("function")
+    k_return     = p.cstr("return")
     k_doc_write  = p.cstr("document.write")
     k_doc_title  = p.cstr("document.title")
     k_doc_bg     = p.cstr("document.body.style.backgroundColor")
@@ -138,26 +148,32 @@ def emit_js(p: Program) -> None:
 
     # ------------------------------------------------------------------
     # _js_find_var(vm=X0, name=X1, create=X2) -> X0: var_ptr or 0
+    # Searches BACKWARDS from var_cnt-1 so local call-frame params & `var`s shadow outer frames!
+    # create: 0=lookup only, 1=find-or-create (full scope), 2=local decl (search >= JVS_FRAME_BASE only)
     # ------------------------------------------------------------------
     with p.func("_js_find_var"):
-        p.prologue([X19, X20, X21, X22, X23])
+        p.prologue([X19, X20, X21, X22, X23, X24])
         p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2)
         p.ldr(X22, STATE, ST_PTR_SCRATCH)
         p.mov_imm(X9, JS_VARS_BASE); p.add(X22, X22, X9)
         p.ldr(X23, X19, JVS_VAR_CNT)
-        p.mov_imm(X9, 0)
+        # Search floor = JVS_FRAME_BASE if create == 2, else 0
+        p.mov_imm(X24, 0)
+        p.cmp_imm(X21, 2); p.bne(".start_scan")
+        p.ldr(X24, X19, JVS_FRAME_BASE)
+        p.label(".start_scan")
+        p.mov(X9, X23)                 # i = var_cnt .. floor+1 (checks index i-1)
         p.label(".loop")
-        p.cmp(X9, X23); p.bhs(".not_found")
+        p.cmp(X9, X24); p.bls(".not_found")
+        p.sub_imm(X9, X9, 1)
         p.mov_imm(X10, JS_VAR_SIZE); p.mul(X10, X9, X10); p.add(X0, X22, X10)
         p.mov(X1, X20)
         p.sub_imm(SP, SP, 16); p.str(X9, SP, 0)
         p.bl("strcmp")
         p.ldr(X9, SP, 0); p.add_imm(SP, SP, 16)
-        p.cbnz(X0, ".next")
+        p.cbnz(X0, ".loop")
         p.mov_imm(X10, JS_VAR_SIZE); p.mul(X10, X9, X10); p.add(X0, X22, X10)
         p.b(".done")
-        p.label(".next")
-        p.add_imm(X9, X9, 1); p.b(".loop")
 
         p.label(".not_found")
         p.cbz(X21, ".ret_null")
@@ -172,7 +188,7 @@ def emit_js(p: Program) -> None:
         p.label(".ret_null")
         p.mov_imm(X0, 0)
         p.label(".done")
-        p.epilogue([X19, X20, X21, X22, X23])
+        p.epilogue([X19, X20, X21, X22, X23, X24])
 
     # ------------------------------------------------------------------
     # _js_val_to_str(val=X0, out=X1) -> X0: len
@@ -198,10 +214,11 @@ def emit_js(p: Program) -> None:
 
     # ------------------------------------------------------------------
     # _js_eval_primary(vm=X0, out_val=X1)
-    # Evaluates: int literal, string literal, parenthesized expr, unary '-', or variable!
+    # Evaluates: int literal, string literal, parenthesized expr, unary '-', variable, OR recursive user function call!
     # ------------------------------------------------------------------
     with p.func("_js_eval_primary"):
-        p.prologue([X19, X20, X21, X22], stack_bytes=64)
+        # Stack: [0..63]=ident, [64..367]=arg1 Value, [368..671]=arg2 Value, [672..703]=saved call frame
+        p.prologue([X19, X20, X21, X22, X23, X24], stack_bytes=720)
         p.mov(X19, X0); p.mov(X20, X1)
         p.str(XZR, X20, 0); p.str(XZR, X20, 8); p.strb(WZR, X20, 16)
 
@@ -266,10 +283,95 @@ def emit_js(p: Program) -> None:
         p.str(XZR, X20, 0); p.str(X0, X20, 8)
         p.b(".done")
 
-        # Variable reference
+        # Variable reference OR user-defined function call `foo(arg1, arg2)`!
         p.label(".chk_var")
         p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
         p.cbz(X0, ".done")
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X21, X19, JVS_CUR); p.cmp(X21, X22); p.bhs(".var_lu")
+        p.ldrb(W0, X21, 0); p.cmp_imm(W0, ord("(")); p.bne(".var_lu")
+
+        # --- Function Call! ---
+        p.add_imm(X21, X21, 1); p.str(X21, X19, JVS_CUR)
+        # Zero arg1 & arg2
+        p.add_imm(X0, SP, 64); p.mov_imm(X1, 0); p.mov_imm(X2, 304); p.bl("memset")
+        p.add_imm(X0, SP, 368); p.mov_imm(X1, 0); p.mov_imm(X2, 304); p.bl("memset")
+
+        # Parse optional arg1 and arg2
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X21, X19, JVS_CUR); p.cmp(X21, X22); p.bhs(".fc_lookup")
+        p.ldrb(W0, X21, 0); p.cmp_imm(W0, ord(")")); p.beq(".fc_close")
+        p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X21, X19, JVS_CUR); p.cmp(X21, X22); p.bhs(".fc_lookup")
+        p.ldrb(W0, X21, 0); p.cmp_imm(W0, ord(",")); p.bne(".fc_close")
+        p.add_imm(X21, X21, 1); p.str(X21, X19, JVS_CUR)
+        p.mov(X0, X19); p.add_imm(X1, SP, 368); p.bl("_js_eval_expr")
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.label(".fc_close")
+        p.ldr(X21, X19, JVS_CUR); p.cmp(X21, X22); p.bhs(".fc_lookup")
+        p.ldrb(W0, X21, 0); p.cmp_imm(W0, ord(")")); p.bne(".fc_lookup")
+        p.add_imm(X21, X21, 1); p.str(X21, X19, JVS_CUR)
+
+        # Look up function name [SP] in JS_FUNCS_BASE
+        p.label(".fc_lookup")
+        p.ldr(X23, STATE, ST_PTR_SCRATCH); p.mov_imm(X9, JS_FUNCS_BASE); p.add(X23, X23, X9)
+        p.ldr(X24, X19, JVS_FUNC_CNT)
+        p.mov_imm(X21, 0)
+        p.label(".fc_scan")
+        p.cmp(X21, X24); p.bhs(".done")
+        p.add(X0, X23, X21, "lsl", 6)
+        p.mov(X1, SP); p.bl("strcmp")
+        p.cbz(X0, ".fc_exec")
+        p.add_imm(X21, X21, 1); p.b(".fc_scan")
+
+        p.label(".fc_exec")
+        p.add(X23, X23, X21, "lsl", 6) # X23 = fn entry ptr
+        p.ldr(X0, X19, JVS_STEPS); p.cbz(X0, ".done")
+        # Save caller frame (CUR, VAR_CNT, FRAME_BASE, RET_FLAG) at [SP+672..703]
+        p.ldr(X0, X19, JVS_CUR);        p.str(X0, SP, 672)
+        p.ldr(X0, X19, JVS_VAR_CNT);    p.str(X0, SP, 680)
+        p.ldr(X1, X19, JVS_FRAME_BASE); p.str(X1, SP, 688)
+        p.ldr(X1, X19, JVS_RET_FLAG);   p.str(X1, SP, 696)
+        # Enter callee lexical frame
+        p.str(X0, X19, JVS_FRAME_BASE)
+        p.str(XZR, X19, JVS_RET_FLAG)
+        p.add_imm(X0, X19, JVS_RET_VAL); p.mov_imm(X1, 0); p.mov_imm(X2, 304); p.bl("memset")
+
+        # Bind param1 if present
+        p.ldrb(W0, X23, JF_P1); p.cbz(W0, ".fc_p2")
+        p.mov(X0, X19); p.add_imm(X1, X23, JF_P1); p.mov_imm(X2, 2); p.bl("_js_find_var")
+        p.cbz(X0, ".fc_p2")
+        p.ldr(X1, SP, 64); p.str(X1, X0, JV_TYPE)
+        p.ldr(X1, SP, 72); p.str(X1, X0, JV_IVAL)
+        p.add_imm(X0, X0, JV_SVAL); p.add_imm(X1, SP, 80); p.bl("strcpy_end")
+
+        # Bind param2 if present
+        p.label(".fc_p2")
+        p.ldrb(W0, X23, JF_P2); p.cbz(W0, ".fc_run")
+        p.mov(X0, X19); p.add_imm(X1, X23, JF_P2); p.mov_imm(X2, 2); p.bl("_js_find_var")
+        p.cbz(X0, ".fc_run")
+        p.ldr(X1, SP, 368); p.str(X1, X0, JV_TYPE)
+        p.ldr(X1, SP, 376); p.str(X1, X0, JV_IVAL)
+        p.add_imm(X0, X0, JV_SVAL); p.add_imm(X1, SP, 384); p.bl("strcpy_end")
+
+        # Execute function body `{ ... }`!
+        p.label(".fc_run")
+        p.ldr(X0, X23, JF_BODY); p.str(X0, X19, JVS_CUR)
+        p.mov(X0, X19); p.bl("_js_exec_stmt")
+
+        # Copy JVS_RET_VAL -> out_val (X20)
+        p.mov(X0, X20); p.add_imm(X1, X19, JVS_RET_VAL); p.mov_imm(X2, 304); p.bl("memcpy")
+
+        # Restore caller frame!
+        p.ldr(X0, SP, 672); p.str(X0, X19, JVS_CUR)
+        p.ldr(X0, SP, 680); p.str(X0, X19, JVS_VAR_CNT)
+        p.ldr(X0, SP, 688); p.str(X0, X19, JVS_FRAME_BASE)
+        p.ldr(X0, SP, 696); p.str(X0, X19, JVS_RET_FLAG)
+        p.b(".done")
+
+        # Plain variable lookup
+        p.label(".var_lu")
         p.mov(X0, X19); p.mov(X1, SP); p.mov_imm(X2, 0); p.bl("_js_find_var")
         p.cbz(X0, ".done")
         p.ldr(X1, X0, JV_TYPE); p.str(X1, X20, 0)
@@ -277,7 +379,7 @@ def emit_js(p: Program) -> None:
         p.add_imm(X1, X0, JV_SVAL); p.add_imm(X0, X20, 16); p.bl("strcpy_end")
 
         p.label(".done")
-        p.epilogue([X19, X20, X21, X22], stack_bytes=64)
+        p.epilogue([X19, X20, X21, X22, X23, X24], stack_bytes=720)
 
     # ------------------------------------------------------------------
     # _js_eval_mul(vm=X0, out_val=X1): handles *, /, %
@@ -509,6 +611,7 @@ def emit_js(p: Program) -> None:
         p.ldrb(W0, X20, 0)
         p.cmp_imm(W0, ord("}")); p.beq(".blk_end")
         p.ldr(X1, X19, JVS_STEPS); p.cbz(X1, ".done")
+        p.ldr(X1, X19, JVS_RET_FLAG); p.cbnz(X1, ".done")
         p.mov(X0, X19); p.bl("_js_exec_stmt")
         p.b(".blk_loop")
         p.label(".blk_end")
@@ -533,16 +636,83 @@ def emit_js(p: Program) -> None:
         kw(k_if,        ".do_if")
         kw(k_while,     ".do_while")
         kw(k_for,       ".do_for")
+        kw(k_function,  ".do_function")
+        kw(k_return,    ".do_return")
         kw(k_doc_write, ".do_doc_write")
         kw(k_doc_title, ".do_doc_title")
         kw(k_doc_bg,    ".do_doc_bg")
+        p.mov_imm(X24, 1)              # create=1 (update outer or create)
         p.b(".do_assign")
 
         # --- var / let / const <name> = <expr>; ---
         p.label(".do_vardecl")
         p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
         p.cbz(X0, ".skip_to_semi")
+        p.mov_imm(X24, 2)              # create=2 (frame-local declaration!)
         p.b(".do_assign")
+
+        # --- function <name>(p1, p2) { ... } ---
+        p.label(".do_function")
+        p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
+        p.cbz(X0, ".skip_to_semi")
+        p.ldr(X22, X19, JVS_FUNC_CNT)
+        p.cmp_imm(X22, JF_CAP); p.bhs(".fn_skip_hdr")
+        p.add_imm(X0, X22, 1); p.str(X0, X19, JVS_FUNC_CNT)
+        p.ldr(X23, STATE, ST_PTR_SCRATCH); p.mov_imm(X9, JS_FUNCS_BASE); p.add(X23, X23, X9)
+        p.add(X23, X23, X22, "lsl", 6) # X23 = new fn slot
+        p.mov(X0, X23); p.mov_imm(X1, 0); p.mov_imm(X2, JF_SIZE); p.bl("memset")
+        p.mov(X0, X23); p.mov(X1, SP); p.mov_imm(X2, 23); p.bl("memcpy")
+        p.strb(WZR, X23, 23)
+        # Parse '(p1 [, p2])'
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
+        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("(")); p.bne(".fn_body")
+        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
+        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord(")")); p.beq(".fn_rp")
+        p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
+        p.add_imm(X0, X23, JF_P1); p.mov(X1, SP); p.mov_imm(X2, 15); p.bl("memcpy")
+        p.strb(WZR, X23, JF_P1 + 15)
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
+        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord(",")); p.bne(".fn_rp")
+        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
+        p.add_imm(X0, X23, JF_P2); p.mov(X1, SP); p.mov_imm(X2, 15); p.bl("memcpy")
+        p.strb(WZR, X23, JF_P2 + 15)
+        p.label(".fn_rp")
+        p.ldr(X20, X19, JVS_CUR)
+        p.label(".fn_rp_l")
+        p.cmp(X20, X21); p.bhs(".done")
+        p.ldrb_post(W0, X20, 1); p.cmp_imm(W0, ord(")")); p.bne(".fn_rp_l")
+        p.str(X20, X19, JVS_CUR)
+        p.label(".fn_body")
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X20, X19, JVS_CUR); p.str(X20, X23, JF_BODY)
+        p.mov(X0, X19); p.bl("_js_skip_block"); p.b(".done")
+        p.label(".fn_skip_hdr")
+        p.ldr(X20, X19, JVS_CUR)
+        p.label(".fsh_l")
+        p.cmp(X20, X21); p.bhs(".done")
+        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("{")); p.beq(".fsh_b")
+        p.add_imm(X20, X20, 1); p.b(".fsh_l")
+        p.label(".fsh_b")
+        p.str(X20, X19, JVS_CUR); p.mov(X0, X19); p.bl("_js_skip_block"); p.b(".done")
+
+        # --- return [expr]; ---
+        p.label(".do_return")
+        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".ret_set")
+        p.ldrb(W0, X20, 0)
+        p.cmp_imm(W0, ord(";")); p.beq(".ret_set")
+        p.cmp_imm(W0, ord("}")); p.beq(".ret_set")
+        # Evaluate into stack slot [SP+64] first so recursive calls in expr don't clobber JVS_RET_VAL!
+        p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
+        p.add_imm(X0, X19, JVS_RET_VAL); p.add_imm(X1, SP, 64); p.mov_imm(X2, 304); p.bl("memcpy")
+        p.label(".ret_set")
+        p.mov_imm(X0, 1); p.str(X0, X19, JVS_RET_FLAG)
+        p.b(".skip_to_semi")
 
         # --- document.write( <expr> ); ---
         p.label(".do_doc_write")
@@ -625,6 +795,7 @@ def emit_js(p: Program) -> None:
         p.str(X20, SP, 368)            # [SP+368] = cond_ptr
         p.label(".w_loop")
         p.ldr(X0, X19, JVS_STEPS); p.cbz(X0, ".done")
+        p.ldr(X0, X19, JVS_RET_FLAG); p.cbnz(X0, ".done")
         p.ldr(X0, SP, 368); p.str(X0, X19, JVS_CUR)
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
         p.mov(X0, X19); p.bl("_js_skip_ws")
@@ -665,12 +836,14 @@ def emit_js(p: Program) -> None:
 
         p.label(".f_loop")
         p.ldr(X0, X19, JVS_STEPS); p.cbz(X0, ".f_exit")
+        p.ldr(X0, X19, JVS_RET_FLAG); p.cbnz(X0, ".done")
         p.ldr(X0, SP, 368); p.str(X0, X19, JVS_CUR)
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
         p.ldr(X0, SP, 72); p.cbz(X0, ".f_exit")
         # Run body
         p.ldr(X0, SP, 384); p.str(X0, X19, JVS_CUR)
         p.mov(X0, X19); p.bl("_js_exec_stmt")
+        p.ldr(X0, X19, JVS_RET_FLAG); p.cbnz(X0, ".done")
         # Run step (temporarily limit JVS_END to body_ptr - 1 so step stops cleanly before ')')
         p.ldr(X24, X19, JVS_END)
         p.ldr(X0, SP, 384); p.sub_imm(X0, X0, 1); p.str(X0, X19, JVS_END)
@@ -733,7 +906,7 @@ def emit_js(p: Program) -> None:
         p.cmp_imm(W22, ord("=")); p.bne(".skip_to_semi")
         p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
-        p.mov(X0, X19); p.mov(X1, SP); p.mov_imm(X2, 1); p.bl("_js_find_var")
+        p.mov(X0, X19); p.mov(X1, SP); p.mov(X2, X24); p.bl("_js_find_var")
         p.cbz(X0, ".skip_to_semi")
         p.ldr(X1, SP, 64); p.str(X1, X0, JV_TYPE)
         p.ldr(X1, SP, 72); p.str(X1, X0, JV_IVAL)
@@ -766,6 +939,9 @@ def emit_js(p: Program) -> None:
         p.add(X2, X0, X1); p.str(X2, X19, JVS_END)
         p.str(XZR, X19, JVS_VAR_CNT)
         p.str(XZR, X19, JVS_OUT_LEN)
+        p.str(XZR, X19, JVS_FUNC_CNT)
+        p.str(XZR, X19, JVS_FRAME_BASE)
+        p.str(XZR, X19, JVS_RET_FLAG)
         p.mov_imm(X2, 4096); p.str(X2, X19, JVS_STEPS)
 
         p.label(".loop")
