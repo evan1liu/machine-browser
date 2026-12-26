@@ -16,6 +16,7 @@ sys.path.insert(0, ROOT)
 from mc.arch64 import *
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
+from mc.mod_net import emit_net
 from mc.mod_img import emit_img
 
 
@@ -50,6 +51,7 @@ def test_png_and_bmp_decoders() -> None:
 
     p = Program()
     emit_runtime(p, entry_fn="img_test_main")
+    emit_net(p, has_tls=False)
     emit_img(p)
 
     lbl_png1 = p.rodata(png_rgb_bytes, align=8)

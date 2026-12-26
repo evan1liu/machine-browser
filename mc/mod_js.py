@@ -43,6 +43,7 @@ JVS_FUNC_CNT   = 0x28  # u64 defined JS functions
 JVS_FRAME_BASE = 0x30  # u64 var_cnt floor for current lexical call frame
 JVS_RET_FLAG   = 0x38  # u64 1 when `return` was executed
 JVS_RET_VAL    = 0x40  # 304 B Value struct (+0=type, +8=ival, +16=sval[272])
+JVS_CALL_DEPTH = 0x180 # u64 active recursion depth (capped at 20 for stack safety)
 
 JS_FUNCS_BASE  = 0xAC00  # 16 functions * 64 bytes (0xAC00..0xAFFF)
 JF_SIZE        = 64
@@ -328,6 +329,8 @@ def emit_js(p: Program) -> None:
         p.label(".fc_exec")
         p.add(X23, X23, X21, "lsl", 6) # X23 = fn entry ptr
         p.ldr(X0, X19, JVS_STEPS); p.cbz(X0, ".done")
+        p.ldr(X0, X19, JVS_CALL_DEPTH); p.cmp_imm(X0, 20); p.bhs(".done")
+        p.add_imm(X0, X0, 1); p.str(X0, X19, JVS_CALL_DEPTH)
         # Save caller frame (CUR, VAR_CNT, FRAME_BASE, RET_FLAG) at [SP+672..703]
         p.ldr(X0, X19, JVS_CUR);        p.str(X0, SP, 672)
         p.ldr(X0, X19, JVS_VAR_CNT);    p.str(X0, SP, 680)
@@ -368,6 +371,7 @@ def emit_js(p: Program) -> None:
         p.ldr(X0, SP, 680); p.str(X0, X19, JVS_VAR_CNT)
         p.ldr(X0, SP, 688); p.str(X0, X19, JVS_FRAME_BASE)
         p.ldr(X0, SP, 696); p.str(X0, X19, JVS_RET_FLAG)
+        p.ldr(X0, X19, JVS_CALL_DEPTH); p.sub_imm(X0, X0, 1); p.str(X0, X19, JVS_CALL_DEPTH)
         p.b(".done")
 
         # Plain variable lookup
@@ -942,6 +946,7 @@ def emit_js(p: Program) -> None:
         p.str(XZR, X19, JVS_FUNC_CNT)
         p.str(XZR, X19, JVS_FRAME_BASE)
         p.str(XZR, X19, JVS_RET_FLAG)
+        p.str(XZR, X19, JVS_CALL_DEPTH)
         p.mov_imm(X2, 4096); p.str(X2, X19, JVS_STEPS)
 
         p.label(".loop")

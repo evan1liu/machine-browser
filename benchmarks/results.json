@@ -1,0 +1,107 @@
+{
+  "meta": {
+    "browser_bytes": 64208,
+    "browser_stripped_bytes": 58557,
+    "browser_text_bytes": 50320,
+    "browser_rodata_bytes": 8109,
+    "browser_insns": 12580,
+    "browser_funcs": 118,
+    "browser_ldd_count": 0,
+    "chrome_version": "Google Chrome for Testing 158.0.8127.18",
+    "chrome_binary_bytes": 298978696,
+    "chrome_install_kb": 419040,
+    "chrome_ldd_count": 87
+  },
+  "benchmarks": {
+    "cold_start": {
+      "machine_browser": {
+        "runs": 10,
+        "median_ms": 0.27,
+        "min_ms": 0.24,
+        "max_ms": 0.48,
+        "peak_rss_main_kb": 84,
+        "peak_rss_tree_kb": 84
+      },
+      "chromium": {
+        "runs": 5,
+        "median_ms": 25.57,
+        "min_ms": 25.05,
+        "max_ms": 26.57,
+        "peak_rss_main_kb": 61200,
+        "peak_rss_tree_kb": 61200
+      }
+    },
+    "local_render": {
+      "machine_browser": {
+        "runs": 7,
+        "median_ms": 8.08,
+        "min_ms": 6.76,
+        "max_ms": 8.26,
+        "peak_rss_main_kb": 4224,
+        "peak_rss_tree_kb": 4224
+      },
+      "chromium": {
+        "runs": 5,
+        "median_ms": 1623.6,
+        "min_ms": 1538.6,
+        "max_ms": 1839.69,
+        "peak_rss_main_kb": 239152,
+        "peak_rss_tree_kb": 1440292
+      }
+    },
+    "https_example": {
+      "machine_browser": {
+        "runs": 5,
+        "median_ms": 78.78,
+        "min_ms": 74.38,
+        "max_ms": 84.38,
+        "peak_rss_main_kb": 4096,
+        "peak_rss_tree_kb": 4096
+      },
+      "chromium": {
+        "runs": 3,
+        "median_ms": 2610.03,
+        "min_ms": 2509.95,
+        "max_ms": 2778.85,
+        "peak_rss_main_kb": 239928,
+        "peak_rss_tree_kb": 1452492
+      }
+    },
+    "https_hn": {
+      "machine_browser": {
+        "runs": 5,
+        "median_ms": 285.0,
+        "min_ms": 274.36,
+        "max_ms": 438.36,
+        "peak_rss_main_kb": 4224,
+        "peak_rss_tree_kb": 4224
+      },
+      "chromium": {
+        "runs": 3,
+        "median_ms": 2449.52,
+        "min_ms": 2437.77,
+        "max_ms": 2728.41,
+        "peak_rss_main_kb": 246836,
+        "peak_rss_tree_kb": 1472996
+      }
+    },
+    "https_wiki": {
+      "machine_browser": {
+        "runs": 3,
+        "median_ms": 505.02,
+        "min_ms": 474.75,
+        "max_ms": 554.64,
+        "peak_rss_main_kb": 5504,
+        "peak_rss_tree_kb": 5504
+      },
+      "chromium": {
+        "runs": 3,
+        "median_ms": 4451.92,
+        "min_ms": 4143.82,
+        "max_ms": 6059.13,
+        "peak_rss_main_kb": 250416,
+        "peak_rss_tree_kb": 1539484
+      }
+    }
+  }
+}

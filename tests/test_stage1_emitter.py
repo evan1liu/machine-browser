@@ -269,8 +269,8 @@ def test_browser_binary_audit() -> None:
     assert "<_start>:" in od and "<browser_main>:" in od, "Missing symbols in objdump -d"
     assert ".inst" not in od and "undefined" not in od.lower(), "Undefined instruction in ./browser!"
 
-    # Execute natively
-    run = subprocess.run([bpath], capture_output=True, text=True, timeout=5)
+    # Execute natively (--help exits immediately without launching X11 window)
+    run = subprocess.run([bpath, "--help"], capture_output=True, text=True, timeout=5)
     assert run.returncode == 0, f"./browser exited {run.returncode}"
     assert "AArch64 Pure Machine-Code Web Browser" in run.stdout
     print(f"[PASS] ./browser static ELF64 audit & native run passed ({os.path.getsize(bpath)} bytes)!")
