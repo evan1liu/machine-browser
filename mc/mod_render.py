@@ -20,13 +20,14 @@ from .font8x16 import build_font8x16
 from .syscalls import SYS_openat, SYS_close, AT_FDCWD, O_WRONLY, O_CREAT, O_TRUNC
 from .state import (
     ST_WIN_W, ST_WIN_H, ST_BIN_SIZE, ST_LOAD_MS, ST_RENDER_MS,
-    ST_HTTP_STATUS, ST_URL_SCHEME, ST_DOC_HEIGHT, ST_SCROLL_Y,
+    ST_HTTP_STATUS, ST_HTTP_GZIP, ST_IS_HTTPS, ST_URL_SCHEME, ST_DOC_HEIGHT, ST_SCROLL_Y,
     ST_DRAW_CNT, ST_LINK_CNT, ST_TITLE_LEN, ST_PAGE_BG,
     ST_HOVER_LINK, ST_URL_EDITING, ST_URL_EDIT_LEN,
     ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_TITLE, ST_PTR_STATUS,
-    ST_PTR_SCRATCH, ST_PTR_DRAW_CMDS, ST_PTR_LINKS, ST_PTR_FB,
+    ST_PTR_SCRATCH, ST_PTR_TLS, ST_PTR_DRAW_CMDS, ST_PTR_LINKS, ST_PTR_FB,
     CHROME_TOP_H, CHROME_BOT_H,
 )
+from .mod_tls import TLS_CERT_SAN, TLS_CERT_SUBJ
 from .mod_html import (
     CMD_TEXT, CMD_FILL_RECT, CMD_BORDER_RECT, CMD_HR_LINE, CMD_IMAGE,
     CMD_OFF_TYPE, CMD_OFF_FLAGS, CMD_OFF_X, CMD_OFF_Y, CMD_OFF_W, CMD_OFF_H,
@@ -79,6 +80,9 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
     s_sb_ms    = p.cstr("ms | ")
     s_sb_ren   = p.cstr("ms ren")
     s_sb_http  = p.cstr("HTTP ")
+    s_sb_tls   = p.cstr("TLS1.3[")
+    s_sb_tls_e = p.cstr("] | ")
+    s_sb_gzip  = p.cstr("GZIP | ")
     s_sb_sep   = p.cstr(" - ")
     s_ppm_p6   = p.cstr("P6\n")
     s_ppm_sp   = p.cstr(" ")
@@ -594,7 +598,30 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.b(".sb_draw_left")
 
         p.label(".sb_normal")
-        p.mov(X0, X25); p.adr(X1, s_sb_http); p.bl("strcpy_end")
+        p.mov(X27, X25)
+        # If HTTPS with parsed X.509 cert SAN/Subject CN, display `TLS1.3[<cert>] | `
+        p.ldr(X9, STATE, ST_IS_HTTPS)
+        p.cbz(X9, ".sb_chk_gz")
+        p.ldr(X10, STATE, ST_PTR_TLS)
+        p.mov_imm(X11, TLS_CERT_SAN); p.add(X1, X10, X11)
+        p.ldrb(W0, X1, 0)
+        p.cbnz(W0, ".sb_emit_tls")
+        p.mov_imm(X11, TLS_CERT_SUBJ); p.add(X1, X10, X11)
+        p.ldrb(W0, X1, 0)
+        p.cbz(W0, ".sb_chk_gz")
+        p.label(".sb_emit_tls")
+        p.str(X1, SP, 8)
+        p.mov(X0, X27); p.adr(X1, s_sb_tls); p.bl("strcpy_end"); p.mov(X27, X0)
+        p.ldr(X1, SP, 8); p.bl("strcpy_end"); p.mov(X27, X0)
+        p.adr(X1, s_sb_tls_e); p.bl("strcpy_end"); p.mov(X27, X0)
+
+        p.label(".sb_chk_gz")
+        p.ldr(X9, STATE, ST_HTTP_GZIP)
+        p.cbz(X9, ".sb_http_st")
+        p.mov(X0, X27); p.adr(X1, s_sb_gzip); p.bl("strcpy_end"); p.mov(X27, X0)
+
+        p.label(".sb_http_st")
+        p.mov(X0, X27); p.adr(X1, s_sb_http); p.bl("strcpy_end")
         p.mov(X27, X0)
         p.ldr(X1, STATE, ST_HTTP_STATUS); p.bl("itoa_u64")
         p.add(X27, X27, X0)
@@ -607,7 +634,7 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
 
         p.label(".sb_draw_left")
         p.mov(X0, X25); p.bl("strlen")
-        p.cmp_imm(X0, 72); p.mov_imm(X1, 72); p.csel(X3, X1, X0, "hi")
+        p.cmp_imm(X0, 86); p.mov_imm(X1, 86); p.csel(X3, X1, X0, "hi")
         p.mov_imm(X0, 12); p.add_imm(X1, X21, 5); p.mov(X2, X25)
         p.mov(W4, W26); p.mov_imm(X5, 8); p.mov_imm(W6, 0); p.mov_imm(X7, 0)
         p.bl("fb_draw_text_clip")

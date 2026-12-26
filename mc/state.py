@@ -43,6 +43,7 @@ ST_MODE            = 0x038  # 0=x11, 1=dump-http, 2=dump-text, 3=dump-layout, 4=
 ST_DUMP_PATH       = 0x040  # char* for --dump-ppm
 ST_WIN_W           = 0x048  # default 1280
 ST_WIN_H           = 0x050  # default 820
+ST_HTTP_WIRE_LEN   = 0x058  # raw wire body bytes before gzip decompression
 
 # Network / HTTP state
 ST_URL_SCHEME      = 0x060  # 0=http, 1=https, 2=file
@@ -60,6 +61,7 @@ ST_NET_FD          = 0x0B8
 ST_NET_IS_TLS      = 0x0C0
 ST_IS_HTTPS        = 0x0C8
 ST_CONTENT_TYPE    = 0x0D0  # 0=html, 1=text/plain, 2=image
+ST_HTTP_GZIP       = 0x0D8  # 1 if Content-Encoding: gzip was decompressed
 
 # HTML / CSS / Layout state
 ST_DOC_HEIGHT      = 0x0E0

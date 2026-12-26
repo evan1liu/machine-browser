@@ -22,8 +22,9 @@ from .syscalls import SYS_openat, SYS_read, SYS_close, AT_FDCWD, O_RDONLY
 from .state import (
     ST_PTR_IMG_POOL, ST_IMG_POOL_POS, ST_PAGE_BG, ST_PTR_PATH,
     ST_URL_SCHEME, ST_URL_PORT, ST_PTR_URL, ST_PTR_HOST,
-    ST_NET_FD, ST_NET_IS_TLS, ST_PTR_SCRATCH,
+    ST_NET_FD, ST_NET_IS_TLS, ST_PTR_SCRATCH, ST_PTR_TLS,
 )
+from .mod_tls import TLS_CERT_ISSUER
 
 # Partition of BUF_IMG_POOL (5 MB = 0x500000):
 #   0x000000 .. 0x2FFFFF (3 MB): persistent decoded 32bpp XRGB images for current page
@@ -446,6 +447,69 @@ def emit_img(p: Program) -> None:
         p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=32)
 
     # ==================================================================
+    # gzip_decompress(src=X0, src_len=X1, dst=X2, dst_cap=X3) -> X0: len or -1
+    # RFC 1952 gzip header parser (FEXTRA/FNAME/FCOMMENT/FHCRC) + RFC 1951 deflate_inflate!
+    # ==================================================================
+    with p.func("gzip_decompress"):
+        p.prologue([X19, X20, X21, X22])
+        p.mov(X19, X0)                 # cur
+        p.add(X20, X0, X1)             # src_end
+        p.mov(X21, X2)                 # dst
+        p.mov(X22, X3)                 # dst_cap
+
+        p.cmp_imm(X1, 18); p.blo(".err")
+        p.ldrb(W4, X19, 0); p.cmp_imm(W4, 0x1F); p.bne(".err")
+        p.ldrb(W4, X19, 1); p.cmp_imm(W4, 0x8B); p.bne(".err")
+        p.ldrb(W4, X19, 2); p.cmp_imm(W4, 0x08); p.bne(".err")
+        p.ldrb(W5, X19, 3)             # W5 = FLG
+        p.add_imm(X19, X19, 10)        # skip 10-byte fixed header
+        p.sub_imm(X6, X20, 8)          # payload end (before 8-byte CRC32+ISIZE trailer)
+
+        # FEXTRA (bit 2 = 0x04)
+        p.tbz(W5, 2, ".chk_fname")
+        p.add_imm(X7, X19, 2); p.cmp(X7, X6); p.bhi(".err")
+        p.ldrb(W8, X19, 0); p.ldrb(W9, X19, 1)
+        p.orr(W8, W8, W9, "lsl", 8)
+        p.add_imm(X19, X19, 2)
+        p.add(X19, X19, X8)
+        p.cmp(X19, X6); p.bhs(".err")
+
+        # FNAME (bit 3 = 0x08): NUL-terminated original filename
+        p.label(".chk_fname")
+        p.tbz(W5, 3, ".chk_fcomment")
+        p.label(".fn_loop")
+        p.cmp(X19, X6); p.bhs(".err")
+        p.ldrb_post(W8, X19, 1)
+        p.cbnz(W8, ".fn_loop")
+
+        # FCOMMENT (bit 4 = 0x10): NUL-terminated comment
+        p.label(".chk_fcomment")
+        p.tbz(W5, 4, ".chk_fhcrc")
+        p.label(".fc_loop")
+        p.cmp(X19, X6); p.bhs(".err")
+        p.ldrb_post(W8, X19, 1)
+        p.cbnz(W8, ".fc_loop")
+
+        # FHCRC (bit 1 = 0x02): 2-byte header CRC16
+        p.label(".chk_fhcrc")
+        p.tbz(W5, 1, ".inflate")
+        p.add_imm(X19, X19, 2)
+
+        p.label(".inflate")
+        p.cmp(X19, X6); p.bhs(".err")
+        p.mov(X0, X19)
+        p.sub(X1, X6, X19)
+        p.mov(X2, X21)
+        p.mov(X3, X22)
+        p.bl("deflate_inflate")
+        p.b(".done")
+
+        p.label(".err")
+        p.mov_imm(X0, -1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22])
+
+    # ==================================================================
     # _paeth(a=W0, b=W1, c=W2) -> W0: Paeth predictor (RFC 2083 §6.6)
     # ==================================================================
     with p.func("_paeth"):
@@ -786,11 +850,14 @@ def emit_img(p: Program) -> None:
         p.ldr(X22, STATE, ST_PTR_IMG_POOL)
         p.mov_imm(X9, IMG_TMP_WORK + 0x1000); p.add(X23, X22, X9)  # save area (60 KB free!)
 
-        # Save BUF_SCRATCH[0..2047], BUF_URL[0..1023], BUF_HOST[0..511], BUF_PATH[0..1023], scheme, port
+        # Save BUF_SCRATCH[0..2047], BUF_URL[0..1023], BUF_HOST[0..511], BUF_PATH[0..1023], X.509 cert metadata, scheme, port
         p.mov(X0, X23); p.ldr(X1, STATE, ST_PTR_SCRATCH); p.mov_imm(X2, 2048); p.bl("memcpy")
         p.add_imm(X0, X23, 2048); p.ldr(X1, STATE, ST_PTR_URL);  p.mov_imm(X2, 1024); p.bl("memcpy")
         p.add_imm(X0, X23, 3072); p.ldr(X1, STATE, ST_PTR_HOST); p.mov_imm(X2, 512);  p.bl("memcpy")
         p.add_imm(X0, X23, 3584); p.ldr(X1, STATE, ST_PTR_PATH); p.mov_imm(X2, 1024); p.bl("memcpy")
+        p.mov_imm(X9, 4608); p.add(X0, X23, X9)
+        p.ldr(X1, STATE, ST_PTR_TLS); p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X1, X1, X9)
+        p.mov_imm(X2, 208); p.bl("memcpy")
         p.ldr(X0, STATE, ST_URL_SCHEME); p.str(X0, SP, 0)
         p.ldr(X0, STATE, ST_URL_PORT);   p.str(X0, SP, 8)
 
@@ -891,6 +958,8 @@ def emit_img(p: Program) -> None:
         p.ldr(X0, STATE, ST_PTR_URL);  p.add_imm(X1, X23, 2048); p.mov_imm(X2, 1024); p.bl("memcpy")
         p.ldr(X0, STATE, ST_PTR_HOST); p.add_imm(X1, X23, 3072); p.mov_imm(X2, 512);  p.bl("memcpy")
         p.ldr(X0, STATE, ST_PTR_PATH); p.add_imm(X1, X23, 3584); p.mov_imm(X2, 1024); p.bl("memcpy")
+        p.ldr(X0, STATE, ST_PTR_TLS); p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X0, X0, X9)
+        p.mov_imm(X9, 4608); p.add(X1, X23, X9); p.mov_imm(X2, 208); p.bl("memcpy")
         p.ldr(X0, SP, 0); p.str(X0, STATE, ST_URL_SCHEME)
         p.ldr(X0, SP, 8); p.str(X0, STATE, ST_URL_PORT)
         p.mov(X0, X26)

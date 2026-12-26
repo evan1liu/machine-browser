@@ -49,9 +49,18 @@ TLS_TMP_H2      = 0x0260  # 32 B
 TLS_ZERO32      = 0x0280  # 32 B
 TLS_EMPTY_HASH  = 0x02A0  # 32 B (SHA256(""))
 TLS_HS_FIN_BUF  = 0x02C0  # 36 B (captured server Finished)
+TLS_CERT_LEN    = 0x02E8  # u64 leaf DER cert byte length
+TLS_HS_MS       = 0x02F0  # u64 TLS 1.3 handshake duration (ms)
 TLS_TX_BUF      = 0x0300  # 18 KB (0x4800)
 TLS_RX_REC_BUF  = 0x4B00  # 18 KB (0x4800)
-TLS_RX_PLN_BUF  = 0x9300  # 18 KB (0x4800)
+TLS_RX_PLN_BUF  = 0x9300  # 18 KB (0x4800) -> ends 0xDB00
+TLS_CERT_ISSUER   = 0xDC00  # 64 B parsed X.509 Issuer CN
+TLS_CERT_SUBJ     = 0xDC40  # 64 B parsed X.509 Subject CN
+TLS_CERT_SAN      = 0xDC80  # 64 B parsed X.509 matching (or first) SAN dNSName
+TLS_CERT_VERIFIED = 0xDCC0  # u64 1 if host matched a SAN dNSName or Subject CN (RFC 6125)
+TLS_CERT_SAN_CNT  = 0xDCC8  # u64 total dNSName entries parsed in SAN extension
+TLS_CERT_CAP      = 0x02F8  # u64 bytes captured into TLS_CERT_BUF
+TLS_CERT_BUF      = 0xDD00  # 8 KB captured TLS Certificate handshake body (0xDD00..0xFD00)
 
 
 def emit_tls(p: Program) -> None:
@@ -91,6 +100,220 @@ def emit_tls(p: Program) -> None:
     ])
     lbl_static_exts = p.rodata(static_exts, align=4, name="tls13_static_exts", dedup=False)
     lbl_ccs_pkt     = p.rodata(bytes([0x14, 0x03, 0x03, 0x00, 0x01, 0x01]), align=4, name="tls13_ccs", dedup=False)
+    lbl_oid_cn      = p.rodata(bytes([0x06, 0x03, 0x55, 0x04, 0x03]), align=1, name="x509_oid_cn", dedup=False)
+    lbl_oid_san     = p.rodata(bytes([0x06, 0x03, 0x55, 0x1D, 0x11]), align=1, name="x509_oid_san", dedup=False)
+
+    # ------------------------------------------------------------------
+    # tls_match_hostname(host=X0, pattern=X1) -> X0: 1=match, 0=no match
+    # RFC 6125 case-insensitive exact match OR single-label left-most wildcard `*.domain.tld`!
+    # ------------------------------------------------------------------
+    with p.func("tls_match_hostname"):
+        p.prologue([X19, X20, X21, X22])
+        p.mov(X19, X0)                 # host
+        p.mov(X20, X1)                 # pattern
+        p.cbz(X19, ".no"); p.cbz(X20, ".no")
+        p.mov(X0, X19); p.bl("strlen"); p.mov(X21, X0)
+        p.mov(X0, X20); p.bl("strlen"); p.mov(X22, X0)
+        p.cbz(X21, ".no"); p.cbz(X22, ".no")
+
+        # 1. Exact case-insensitive match
+        p.cmp(X21, X22); p.bne(".try_wild")
+        p.mov(X0, X19); p.mov(X1, X20); p.mov(X2, X21); p.bl("memcasecmp")
+        p.cbz(X0, ".yes")
+
+        # 2. Wildcard match: pattern starts with "*." (and len >= 4)
+        p.label(".try_wild")
+        p.cmp_imm(X22, 4); p.blo(".no")
+        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("*")); p.bne(".no")
+        p.ldrb(W0, X20, 1); p.cmp_imm(W0, ord(".")); p.bne(".no")
+        # Find first '.' in host (must have >= 1 char in first label!)
+        p.mov_imm(X3, 0)
+        p.label(".dot_loop")
+        p.cmp(X3, X21); p.bhs(".no")
+        p.ldrb_reg(W0, X19, X3)
+        p.cmp_imm(W0, ord(".")); p.beq(".got_dot")
+        p.add_imm(X3, X3, 1); p.b(".dot_loop")
+        p.label(".got_dot")
+        p.cbz(X3, ".no")               # leading dot disallowed
+        # Remaining host from '.' onward (len = X21 - X3) must equal pattern+1 (len = X22 - 1)
+        p.sub(X4, X21, X3)             # host tail len (including '.')
+        p.sub_imm(X5, X22, 1)          # pat tail len (including '.')
+        p.cmp(X4, X5); p.bne(".no")
+        p.add(X0, X19, X3); p.add_imm(X1, X20, 1); p.mov(X2, X4); p.bl("memcasecmp")
+        p.cbz(X0, ".yes")
+
+        p.label(".no")
+        p.mov_imm(X0, 0); p.b(".done")
+        p.label(".yes")
+        p.mov_imm(X0, 1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22])
+
+    # ------------------------------------------------------------------
+    # _tls_parse_x509_cert(host=X0): Parses leaf X.509 DER cert captured in TLS_CERT_BUF
+    # Extracts LeafCert byte length, Issuer CN, Subject CN, walks ALL SubjectAltName
+    # dNSName entries (OID 2.5.29.17 -> tag 0x82), and performs RFC 6125 hostname verification!
+    # ------------------------------------------------------------------
+    with p.func("_tls_parse_x509_cert"):
+        # Stack: [0..63]=tmp dNSName buffer, [64]=saved X2
+        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=80)
+        p.mov(X25, X0)                 # X25 = target host C-string
+        p.ldr(X19, STATE, ST_PTR_TLS)
+        p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X0, X19, X9); p.mov_imm(X1, 0); p.mov_imm(X2, 208); p.bl("memset")
+        p.str(XZR, X19, TLS_CERT_LEN)
+
+        p.ldr(X20, X19, TLS_CERT_CAP)  # captured Certificate body len
+        p.cmp_imm(X20, 16); p.blo(".done")
+        p.mov_imm(X9, TLS_CERT_BUF); p.add(X21, X19, X9)
+        p.add(X22, X21, X20)           # cap end
+
+        # TLS 1.3 Certificate body: u8 ctx_len, ctx[ctx_len], u24be list_len, u24be leaf_len, leaf_der...
+        p.ldrb(W0, X21, 0)
+        p.add_imm(X21, X21, 1); p.add(X21, X21, X0)
+        p.add_imm(X21, X21, 3)         # skip list_len(3)
+        p.add_imm(X0, X21, 3); p.cmp(X0, X22); p.bhi(".done")
+        p.ldrb(W1, X21, 0); p.ldrb(W2, X21, 1); p.ldrb(W3, X21, 2)
+        p.lsl_imm(W1, W1, 16); p.orr(W1, W1, W2, "lsl", 8); p.orr(W23, W1, W3)  # leaf cert len
+        p.str(X23, X19, TLS_CERT_LEN)
+        p.add_imm(X21, X21, 3)         # X21 = start of leaf X.509 DER!
+
+        # Bound scan to min(X21 + leaf_len, X22)
+        p.add(X0, X21, X23)
+        p.cmp(X0, X22); p.csel(X22, X0, X22, "lo")
+
+        # Scan DER for OID 2.5.4.3 (CN) and OID 2.5.29.17 (SAN)
+        p.mov(X23, X21)
+        p.mov_imm(X24, 0)              # cn_seen_count
+        p.label(".scan")
+        p.add_imm(X0, X23, 8); p.cmp(X0, X22); p.bhi(".check_subj_verify")
+        p.ldrb(W0, X23, 0)
+        p.cmp_imm(W0, 0x06); p.bne(".adv")
+
+        # Check CN OID: 06 03 55 04 03
+        p.mov(X0, X23); p.adr(X1, lbl_oid_cn); p.mov_imm(X2, 5); p.bl("memcmp")
+        p.cbnz(X0, ".chk_san")
+        # Next byte: string tag (0x0C UTF8, 0x13 Printable, 0x16 IA5), then u8 len
+        p.ldrb(W1, X23, 5)
+        p.cmp_imm(W1, 0x0C); p.beq(".cn_ok")
+        p.cmp_imm(W1, 0x13); p.beq(".cn_ok")
+        p.cmp_imm(W1, 0x16); p.bne(".adv")
+        p.label(".cn_ok")
+        p.ldrb(W2, X23, 6)             # string len
+        p.cbz(W2, ".adv")
+        p.cmp_imm(W2, 62); p.mov_imm(W3, 62); p.csel(W2, W3, W2, "hi")
+        p.add_imm(X3, X23, 7); p.add(X4, X3, X2); p.cmp(X4, X22); p.bhi(".adv")
+        # First CN -> Issuer, later CN -> Subject (also copy first into Subject as fallback)
+        p.cbnz(X24, ".cn_subj")
+        p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X0, X19, X9)
+        p.mov(X1, X3); p.str(X2, SP, 64); p.bl("memcpy")
+        p.ldr(X2, SP, 64)
+        p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X0, X19, X9); p.strb_reg(WZR, X0, X2)
+        p.label(".cn_subj")
+        p.mov_imm(X9, TLS_CERT_SUBJ); p.add(X0, X19, X9)
+        p.add_imm(X1, X23, 7); p.str(X2, SP, 64); p.bl("memcpy")
+        p.ldr(X2, SP, 64)
+        p.mov_imm(X9, TLS_CERT_SUBJ); p.add(X0, X19, X9); p.strb_reg(WZR, X0, X2)
+        p.add_imm(X24, X24, 1)
+        p.add_imm(X23, X23, 7); p.b(".scan")
+
+        # Check SAN OID: 06 03 55 1D 11 -> parse OCTET STRING (0x04) + SEQUENCE (0x30), walk ALL GeneralNames!
+        p.label(".chk_san")
+        p.mov(X0, X23); p.adr(X1, lbl_oid_san); p.mov_imm(X2, 5); p.bl("memcmp")
+        p.cbnz(X0, ".adv")
+        p.add_imm(X26, X23, 5)         # X26 = cursor right after SAN OID
+        # Skip optional critical BOOLEAN (01 01 FF)
+        p.add_imm(X0, X26, 8); p.cmp(X0, X22); p.bhi(".adv")
+        p.ldrb(W1, X26, 0); p.cmp_imm(W1, 0x01); p.bne(".san_oct")
+        p.add_imm(X26, X26, 3)
+
+        # Parse OCTET STRING (0x04) + DER length, then SEQUENCE (0x30) + DER length -> X1 = seq_len
+        p.label(".san_oct")
+        for tag_idx, expected_tag in enumerate((0x04, 0x30)):
+            p.add_imm(X0, X26, 4); p.cmp(X0, X22); p.bhi(".adv")
+            p.ldrb_post(W1, X26, 1); p.cmp_imm(W1, expected_tag); p.bne(".adv")
+            p.ldrb_post(W1, X26, 1)
+            p.tbz(W1, 7, f".san_s{tag_idx}")
+            p.and_imm(W2, W1, 0x7F)
+            p.cmp_imm(W2, 3); p.bhi(".adv")
+            p.mov_imm(X1, 0)
+            p.label(f".san_l{tag_idx}")
+            p.cbz(W2, f".san_s{tag_idx}")
+            p.cmp(X26, X22); p.bhs(".adv")
+            p.ldrb_post(W3, X26, 1)
+            p.lsl_imm(X1, X1, 8); p.orr(X1, X1, X3)
+            p.sub_imm(W2, W2, 1); p.b(f".san_l{tag_idx}")
+            p.label(f".san_s{tag_idx}")
+
+        # X26 = start of GeneralNames inside SAN SEQUENCE; X27 = min(X26 + seq_len, X22)
+        p.add(X27, X26, X1)
+        p.cmp(X27, X22); p.csel(X27, X22, X27, "hi")
+
+        p.label(".san_loop")
+        p.add_imm(X0, X26, 2); p.cmp(X0, X27); p.bhi(".san_done")
+        p.ldrb_post(W0, X26, 1)        # GeneralName tag (0x82 = dNSName)
+        p.ldrb_post(W1, X26, 1)        # DER length byte
+        p.tbz(W1, 7, ".gn_len_ok")
+        p.and_imm(W2, W1, 0x7F)
+        p.cmp_imm(W2, 3); p.bhi(".san_done")
+        p.mov_imm(X1, 0)
+        p.label(".gn_len_l")
+        p.cbz(W2, ".gn_len_ok")
+        p.cmp(X26, X27); p.bhs(".san_done")
+        p.ldrb_post(W3, X26, 1)
+        p.lsl_imm(X1, X1, 8); p.orr(X1, X1, X3)
+        p.sub_imm(W2, W2, 1); p.b(".gn_len_l")
+
+        p.label(".gn_len_ok")
+        p.add(X4, X26, X1); p.cmp(X4, X27); p.bhi(".san_done")
+        p.cmp_imm(W0, 0x82); p.bne(".gn_next")
+        p.cbz(X1, ".gn_next")
+
+        # Found a dNSName entry at X26, len X1!
+        p.str(X1, SP, 64)              # save full glen
+        p.mov_imm(X9, TLS_CERT_SAN_CNT); p.add(X9, X19, X9)
+        p.ldr(X10, X9, 0); p.add_imm(X10, X10, 1); p.str(X10, X9, 0)
+        p.cmp_imm(X1, 62); p.mov_imm(X2, 62); p.csel(X2, X2, X1, "hi")
+        p.mov(X0, SP); p.mov(X1, X26); p.str(X2, SP, 72); p.bl("memcpy")
+        p.ldr(X2, SP, 72); p.strb_reg(WZR, SP, X2)
+
+        # Save first SAN into TLS_CERT_SAN unconditionally as default
+        p.mov_imm(X9, TLS_CERT_SAN_CNT); p.add(X9, X19, X9); p.ldr(X10, X9, 0)
+        p.cmp_imm(X10, 1); p.bne(".gn_chk_match")
+        p.mov_imm(X9, TLS_CERT_SAN); p.add(X0, X19, X9); p.mov(X1, SP); p.bl("strcpy_end")
+
+        # Check RFC 6125 hostname match against target host (X25)!
+        p.label(".gn_chk_match")
+        p.mov_imm(X9, TLS_CERT_VERIFIED); p.add(X9, X19, X9); p.ldr(X10, X9, 0)
+        p.cbnz(X10, ".gn_restore")
+        p.mov(X0, X25); p.mov(X1, SP); p.bl("tls_match_hostname")
+        p.cbz(X0, ".gn_restore")
+        p.mov_imm(X9, TLS_CERT_VERIFIED); p.add(X9, X19, X9); p.mov_imm(X10, 1); p.str(X10, X9, 0)
+        p.mov_imm(X9, TLS_CERT_SAN); p.add(X0, X19, X9); p.mov(X1, SP); p.bl("strcpy_end")
+
+        p.label(".gn_restore")
+        p.ldr(X1, SP, 64)
+        p.label(".gn_next")
+        p.add(X26, X26, X1)
+        p.b(".san_loop")
+
+        p.label(".san_done")
+        p.mov(X23, X27)
+        p.b(".scan")
+
+        p.label(".adv")
+        p.add_imm(X23, X23, 1); p.b(".scan")
+
+        # Fallback: if no SAN matched, check Subject CN against host (RFC 6125 fallback)
+        p.label(".check_subj_verify")
+        p.mov_imm(X9, TLS_CERT_VERIFIED); p.add(X9, X19, X9); p.ldr(X10, X9, 0)
+        p.cbnz(X10, ".done")
+        p.mov_imm(X9, TLS_CERT_SUBJ); p.add(X1, X19, X9)
+        p.mov(X0, X25); p.bl("tls_match_hostname")
+        p.cbz(X0, ".done")
+        p.mov_imm(X9, TLS_CERT_VERIFIED); p.add(X9, X19, X9); p.mov_imm(X10, 1); p.str(X10, X9, 0)
+
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=80)
 
     # ------------------------------------------------------------------
     # _tls_make_nonce(iv12=X0, seq=X1, out12=X2)
@@ -271,6 +494,8 @@ def emit_tls(p: Program) -> None:
         p.mov(X0, X19); p.mov_imm(X1, 0); p.mov_imm(X2, 0x300); p.bl("memset")
         p.ldr(X0, SP, 64)
         p.str(X0, X19, TLS_FD)
+        p.bl("clock_ms")
+        p.str(X0, SP, 80)              # [SP+80] = tls_start_ms
 
         # Precompute empty SHA-256("") into TLS_EMPTY_HASH
         p.mov(X0, X19); p.mov_imm(X1, 0); p.add_imm(X2, X19, TLS_EMPTY_HASH)
@@ -525,6 +750,18 @@ def emit_tls(p: Program) -> None:
         p.ldr(X0, SP, 24)              # msg_type
         p.cmp_imm(X0, 0x14); p.beq(".hs_take_fin")
 
+        # If Certificate (type 11 == 0x0B), also capture up to 8192 bytes for ASN.1 X.509 parsing!
+        p.cmp_imm(X0, 0x0B); p.bne(".hs_hash_chunk")
+        p.ldr(X26, X19, TLS_CERT_CAP)
+        p.mov_imm(X1, 8192); p.sub(X1, X1, X26)
+        p.cbz(X1, ".hs_hash_chunk")
+        p.cmp(X25, X1); p.csel(X2, X25, X1, "lo")
+        p.mov_imm(X9, TLS_CERT_BUF); p.add(X0, X19, X9); p.add(X0, X0, X26)
+        p.mov(X1, X22)
+        p.str(X2, SP, 56); p.bl("memcpy"); p.ldr(X2, SP, 56)
+        p.add(X26, X26, X2); p.str(X26, X19, TLS_CERT_CAP)
+
+        p.label(".hs_hash_chunk")
         # Hash chunk directly into transcript_sha
         p.add_imm(X0, X19, TLS_SHA_CTX); p.mov(X1, X22); p.mov(X2, X25); p.bl("sha256_update")
         p.add(X22, X22, X25)
@@ -616,6 +853,9 @@ def emit_tls(p: Program) -> None:
         p.str(XZR, X19, TLS_C_SEQ)
         p.str(XZR, X19, TLS_S_SEQ)
         p.mov_imm(X0, 1); p.str(X0, X19, TLS_APP_READY)
+        p.mov(X0, X20); p.bl("_tls_parse_x509_cert")
+        p.bl("clock_ms")
+        p.ldr(X1, SP, 80); p.sub(X0, X0, X1); p.str(X0, X19, TLS_HS_MS)
         p.mov_imm(X0, 0); p.b(".done")
 
         p.label(".err")

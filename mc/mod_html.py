@@ -2347,12 +2347,15 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.bl("strcpy_end")
         p.mov_imm(W0, 1); p.str(W0, X27, SF_LINK_ACTIVE)
         p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_LINK | FLG_UNDERLINE); p.str(W0, X27, SF_FLAGS)
-        # Contrast-aware link color based on inherited text brightness (dark text -> deep blue; light text -> cyan!)
+        # Contrast-aware link color using perceptual luma (R*3 + G*6 + B): dark text -> deep blue; light text -> cyan!
         p.ldr(W0, X27, SF_COLOR)
         p.ubfx(W1, W0, 16, 8); p.ubfx(W2, W0, 8, 8); p.and_imm(W3, W0, 0xFF)
-        p.add(W1, W1, W2); p.add(W1, W1, W3)
+        p.add(W1, W1, W1, "lsl", 1)    # R*3
+        p.add(W2, W2, W2, "lsl", 1)    # G*3
+        p.add(W1, W1, W2, "lsl", 1)    # R*3 + G*6
+        p.add(W1, W1, W3)              # R*3 + G*6 + B
         p.mov_imm(W2, DEFAULT_DARK_LK); p.mov_imm(W3, DEFAULT_LITE_LK)
-        p.cmp_imm(W1, 380); p.csel(W2, W3, W2, "lo")
+        p.cmp_imm(W1, 1100); p.csel(W2, W3, W2, "lo")
         p.str(W2, X27, SF_COLOR)
         p.b(".apply_css")
 
@@ -2392,12 +2395,15 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.tst_imm(W25, CSS_M_BG); p.beq(".c_fs")
         p.ldr(W0, X26, RULE_OFF_BG)
         p.str(W0, X27, SF_BG)
-        # Note: if element is not body and has a light bg, make its text dark unless color was explicit!
+        # Perceptual luma (R*3 + G*6 + B > 1100) picks dark text on bright backgrounds (white/ivory/orange/yellow)
         p.mov_imm(W1, COLOR_NONE); p.cmp(W0, W1); p.beq(".c_fs")
         p.tst_imm(W25, CSS_M_COLOR); p.bne(".c_fs")
         p.ubfx(W2, W0, 16, 8); p.ubfx(W3, W0, 8, 8); p.and_imm(W4, W0, 0xFF)
-        p.add(W2, W2, W3); p.add(W2, W2, W4)
-        p.cmp_imm(W2, 380); p.bls(".c_bg_dark")
+        p.add(W2, W2, W2, "lsl", 1)    # R*3
+        p.add(W3, W3, W3, "lsl", 1)    # G*3
+        p.add(W2, W2, W3, "lsl", 1)    # R*3 + G*6
+        p.add(W2, W2, W4)              # R*3 + G*6 + B
+        p.cmp_imm(W2, 1100); p.bls(".c_bg_dark")
         p.mov_imm(W1, DEFAULT_LITE_FG); p.str(W1, X27, SF_COLOR); p.b(".c_fs")
         p.label(".c_bg_dark")
         p.mov_imm(W1, DEFAULT_DARK_FG); p.str(W1, X27, SF_COLOR)
@@ -2700,7 +2706,16 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.cmp_imm(X0, 0); p.bge(".pop_dec")
 
         p.ldr(W0, X24, SF_DISP)
-        p.cbz(W0, ".pop_dec")
+        p.cbnz(W0, ".pop_block")
+        # Inline table cell separator: add 10px gap after </td> / </th> when mid-line
+        p.mov(X0, X24); p.adr(X1, t_td); p.bl("strcmp"); p.cbz(X0, ".td_gap")
+        p.mov(X0, X24); p.adr(X1, t_th); p.bl("strcmp"); p.cbnz(X0, ".pop_dec")
+        p.label(".td_gap")
+        p.ldr(X0, X21, LV_AT_LINE_START); p.cbnz(X0, ".pop_dec")
+        p.ldr(X9, X21, LV_CUR_X); p.add_imm(X9, X9, 10); p.str(X9, X21, LV_CUR_X)
+        p.b(".pop_dec")
+
+        p.label(".pop_block")
 
         # If closing a display:flex container itself, jump LV_CUR_Y to SF_FLEX_MAX_Y!
         p.cmp_imm(W0, 3); p.bne(".close_blk_nl")

@@ -14,7 +14,11 @@ from mc.arch64 import X0, X1, X2, X19, X20, X21, X22, X23, X24, STATE
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
 from mc.mod_crypto import emit_crypto
-from mc.mod_tls import emit_tls
+from mc.mod_tls import (
+    emit_tls, TLS_CERT_LEN, TLS_HS_MS, TLS_CERT_ISSUER, TLS_CERT_SUBJ, TLS_CERT_SAN,
+    TLS_CERT_VERIFIED, TLS_CERT_SAN_CNT,
+)
+from mc.syscalls import SYS_close
 from mc.mod_net import emit_net
 from mc.mod_img import emit_img
 from mc.mod_js import emit_js
@@ -23,7 +27,7 @@ from mc.mod_render import emit_render
 from mc.mod_x11 import emit_x11
 from mc.state import (
     ST_LOAD_MS, ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN,
-    ST_PTR_URL, ST_PTR_SCRATCH, ST_MODE, ST_DUMP_PATH,
+    ST_PTR_URL, ST_PTR_SCRATCH, ST_PTR_TLS, ST_MODE, ST_DUMP_PATH,
     MODE_X11, MODE_DUMP_HTTP, MODE_DUMP_LAYOUT, MODE_DUMP_PPM,
 )
 
@@ -34,7 +38,7 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
     if has_tls:
         emit_crypto(p)
         emit_tls(p)
-    emit_net(p, has_tls=has_tls)
+    emit_net(p, has_tls=has_tls, has_gzip=True)
     emit_img(p)
     emit_js(p)
     emit_html_css(p, has_img=True, has_js=True)
@@ -46,16 +50,29 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
     s_flg_lay   = p.cstr("--dump-layout")
     s_flg_ppm   = p.cstr("--dump-ppm")
     s_flg_res   = p.cstr("--resolve")
+    s_flg_tls   = p.cstr("--tls-info")
     s_flg_help  = p.cstr("--help")
     s_usage     = p.cstr(
-        "AArch64 Pure Machine-Code Web Browser (Zero libc / Zero Xlib / Raw ELF64)\n"
+        "AArch64 Pure Machine-Code Web Browser (Zero libc / Zero OpenSSL / Zero Xlib)\n"
         "Usage:\n"
-        "  ./browser [url]                       Open interactive raw X11 GUI window\n"
+        "  ./browser [url]                       Open interactive raw X11 GUI (default: about:home)\n"
         "  ./browser --dump-ppm <out.ppm> <url>  Render page + browser chrome to PPM\n"
         "  ./browser --dump-layout <url>         Dump parsed HTML5/CSS layout & links\n"
-        "  ./browser --dump-http <url>           Fetch raw HTTP/1.1 body to stdout\n"
+        "  ./browser --dump-http <url>           Fetch raw HTTP/HTTPS body to stdout\n"
+        "  ./browser --tls-info <host>           Run live TLS 1.3 handshake & parse X.509 cert\n"
         "  ./browser --resolve <base> <href>     Resolve relative URL\n"
     )
+    s_ti_hdr    = p.cstr("TLS 1.3 Pure AArch64 Handshake: OK\nCipher:    TLS_CHACHA20_POLY1305_SHA256 (0x1303)\nKeyExch:   X25519 (Curve25519 RFC 7748)\nHost:      ")
+    s_ti_ms     = p.cstr("\nHandshake: ")
+    s_ti_ms_u   = p.cstr(" ms\nLeafCert:  ")
+    s_ti_der    = p.cstr(" bytes DER\nIssuerCN:  ")
+    s_ti_subj   = p.cstr("\nSubjCN:    ")
+    s_ti_san    = p.cstr("\nSAN DNS:   ")
+    s_ti_scnt   = p.cstr("\nSAN Count: ")
+    s_ti_ver    = p.cstr("\nHostname:  ")
+    s_ti_vok    = p.cstr("VERIFIED (RFC 6125)")
+    s_ti_vbad   = p.cstr("MISMATCH")
+    s_ti_fail   = p.cstr("TLS_HANDSHAKE_FAILED\n")
     s_hdr_stat  = p.cstr("STATUS: ")
     s_hdr_url   = p.cstr(" | URL: ")
     s_hdr_ms    = p.cstr(" | MS: ")
@@ -85,13 +102,55 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
         # --resolve <base> <href>
         p.label(".chk_res")
         p.mov(X0, X21); p.adr(X1, s_flg_res); p.bl("strcmp")
-        p.cbnz(X0, ".chk_http")
+        p.cbnz(X0, ".chk_tlsinfo")
         p.cmp_imm(X19, 4); p.blt(".err_exit")
         p.ldr(X0, X20, 16); p.bl("parse_url")
         p.ldr(X0, X20, 24); p.ldr(X1, STATE, ST_PTR_SCRATCH); p.bl("resolve_url")
         p.mov(X1, X0); p.mov_imm(X0, 1); p.bl("write_cstr")
         p.mov_imm(X0, 1); p.adr(X1, s_nl); p.bl("write_cstr")
         p.mov_imm(X0, 0); p.b(".done")
+
+        # --tls-info <host>
+        p.label(".chk_tlsinfo")
+        p.mov(X0, X21); p.adr(X1, s_flg_tls); p.bl("strcmp")
+        p.cbnz(X0, ".chk_http")
+        p.cmp_imm(X19, 3); p.blt(".err_exit")
+        p.ldr(X22, X20, 16)            # host
+        p.mov(X0, X22); p.bl("dns_resolve")
+        p.cbz(X0, ".ti_err")
+        p.mov_imm(X1, 443); p.bl("tcp_connect")
+        p.cmp_imm(X0, 0); p.blt(".ti_err")
+        p.mov(X23, X0)                 # fd
+        p.mov(X1, X22); p.bl("tls_handshake")
+        p.cmp_imm(X0, 0); p.blt(".ti_err_cl")
+        p.bl("tls_close")
+        p.mov(X0, X23); p.syscall(SYS_close)
+        p.ldr(X24, STATE, ST_PTR_TLS)
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_hdr);  p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.mov(X1, X22);       p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_ms);   p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.ldr(X1, X24, TLS_HS_MS); p.bl("write_u64")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_ms_u); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.ldr(X1, X24, TLS_CERT_LEN); p.bl("write_u64")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_der);  p.bl("write_cstr")
+        p.mov_imm(X1, TLS_CERT_ISSUER); p.add(X1, X24, X1); p.mov_imm(X0, 1); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_subj); p.bl("write_cstr")
+        p.mov_imm(X1, TLS_CERT_SUBJ); p.add(X1, X24, X1); p.mov_imm(X0, 1); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_san);  p.bl("write_cstr")
+        p.mov_imm(X1, TLS_CERT_SAN); p.add(X1, X24, X1); p.mov_imm(X0, 1); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_scnt); p.bl("write_cstr")
+        p.mov_imm(X1, TLS_CERT_SAN_CNT); p.add(X1, X24, X1); p.ldr(X1, X1, 0); p.mov_imm(X0, 1); p.bl("write_u64")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_ver);  p.bl("write_cstr")
+        p.mov_imm(X1, TLS_CERT_VERIFIED); p.add(X1, X24, X1); p.ldr(X1, X1, 0)
+        p.adr(X2, s_ti_vok); p.adr(X0, s_ti_vbad); p.cmp_imm(X1, 0); p.csel(X1, X2, X0, "ne")
+        p.mov_imm(X0, 1); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.adr(X1, s_nl);      p.bl("write_cstr")
+        p.mov_imm(X0, 0); p.b(".done")
+        p.label(".ti_err_cl")
+        p.mov(X0, X23); p.syscall(SYS_close)
+        p.label(".ti_err")
+        p.mov_imm(X0, 2); p.adr(X1, s_ti_fail); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.b(".done")
 
         # --dump-http <url>
         p.label(".chk_http")

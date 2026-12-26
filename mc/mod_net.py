@@ -24,13 +24,13 @@ from .state import (
     ST_PTR_HTTP_RAW, ST_PTR_HTTP_BODY, ST_LOAD_MS,
     ST_URL_SCHEME, ST_URL_PORT, ST_URL_IP, ST_DNS_IP,
     ST_HTTP_STATUS, ST_HTTP_RAW_LEN, ST_HTTP_BODY_LEN, ST_HTTP_BODY_PTR,
-    ST_HTTP_CHUNKED, ST_HTTP_CLEN, ST_REDIRECT_CNT,
+    ST_HTTP_CHUNKED, ST_HTTP_CLEN, ST_HTTP_GZIP, ST_HTTP_WIRE_LEN, ST_REDIRECT_CNT,
     ST_NET_FD, ST_NET_IS_TLS, ST_IS_HTTPS, ST_CONTENT_TYPE,
     CAP_HTTP_RAW, CAP_HTTP_BODY,
 )
 
 
-def emit_net(p: Program, has_tls: bool = False) -> None:
+def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
     """Emit all networking, DNS, URL, and HTTP/1.1 machine-code routines."""
 
     s_resolv      = p.cstr("/etc/resolv.conf")
@@ -42,15 +42,18 @@ def emit_net(p: Program, has_tls: bool = False) -> None:
     s_slash       = p.cstr("/")
     s_get         = p.cstr("GET ")
     s_http11      = p.cstr(" HTTP/1.1\r\nHost: ")
+    enc_hdr       = "Accept-Encoding: gzip, identity\r\n" if has_gzip else "Accept-Encoding: identity\r\n"
     s_req_tail    = p.cstr(
         "\r\nUser-Agent: AArch64-MachineBrowser/1.0 (Linux aarch64; PureMachineCode)\r\n"
         "Accept: text/html,text/plain,*/*\r\n"
-        "Accept-Encoding: identity\r\n"
+        + enc_hdr +
         "Connection: close\r\n\r\n"
     )
     s_clen_hdr    = p.cstr("content-length:")
     s_te_hdr      = p.cstr("transfer-encoding:")
     s_chunked     = p.cstr("chunked")
+    s_cenc_hdr    = p.cstr("content-encoding:")
+    s_gzip        = p.cstr("gzip")
     s_loc_hdr     = p.cstr("location:")
     s_ctype_hdr   = p.cstr("content-type:")
     s_text_plain  = p.cstr("text/plain")
@@ -1086,6 +1089,8 @@ def emit_net(p: Program, has_tls: bool = False) -> None:
         p.str(XZR, STATE, ST_REDIRECT_CNT)
         p.str(XZR, STATE, ST_HTTP_STATUS)
         p.str(XZR, STATE, ST_HTTP_BODY_LEN)
+        p.str(XZR, STATE, ST_HTTP_WIRE_LEN)
+        p.str(XZR, STATE, ST_HTTP_GZIP)
         p.str(XZR, STATE, ST_IS_HTTPS)
 
         # Copy initial URL to BUF_URL (if different)
@@ -1324,6 +1329,7 @@ def emit_net(p: Program, has_tls: bool = False) -> None:
 
         # Reset per-response header flags
         p.str(XZR, STATE, ST_HTTP_CHUNKED)
+        p.str(XZR, STATE, ST_HTTP_GZIP)
         p.mov_imm(X0, -1)
         p.str(X0, STATE, ST_HTTP_CLEN)
         p.str(XZR, STATE, ST_CONTENT_TYPE)
@@ -1380,7 +1386,7 @@ def emit_net(p: Program, has_tls: bool = False) -> None:
         p.adr(X1, s_te_hdr)
         p.mov_imm(X2, 18)
         p.bl("memcasecmp")
-        p.cbnz(X0, ".chk_loc")
+        p.cbnz(X0, ".chk_cenc")
         # Search for "chunked" between X25+18 and X24
         p.add_imm(X19, X25, 18)
         p.label(".te_scan")
@@ -1398,6 +1404,30 @@ def emit_net(p: Program, has_tls: bool = False) -> None:
         p.label(".te_adv")
         p.add_imm(X19, X19, 1)
         p.b(".te_scan")
+
+        # Check Content-Encoding: gzip
+        p.label(".chk_cenc")
+        p.mov(X0, X25)
+        p.adr(X1, s_cenc_hdr)
+        p.mov_imm(X2, 17)
+        p.bl("memcasecmp")
+        p.cbnz(X0, ".chk_loc")
+        p.add_imm(X19, X25, 17)
+        p.label(".ce_scan")
+        p.add_imm(X1, X19, 4)
+        p.cmp(X1, X24)
+        p.bhi(".hdr_next")
+        p.mov(X0, X19)
+        p.adr(X1, s_gzip)
+        p.mov_imm(X2, 4)
+        p.bl("memcasecmp")
+        p.cbnz(X0, ".ce_adv")
+        p.mov_imm(X0, 1)
+        p.str(X0, STATE, ST_HTTP_GZIP)
+        p.b(".hdr_next")
+        p.label(".ce_adv")
+        p.add_imm(X19, X19, 1)
+        p.b(".ce_scan")
 
         # Check Location:
         p.label(".chk_loc")
@@ -1523,7 +1553,7 @@ def emit_net(p: Program, has_tls: bool = False) -> None:
         p.str(X0, STATE, ST_HTTP_BODY_LEN)
         p.ldr(X2, STATE, ST_PTR_HTTP_BODY)
         p.str(X2, STATE, ST_HTTP_BODY_PTR)
-        p.b(".finish_ok")
+        p.b(".maybe_gunzip")
 
         p.label(".plain_body")
         # Clamp raw body len to Content-Length if set and smaller
@@ -1547,6 +1577,31 @@ def emit_net(p: Program, has_tls: bool = False) -> None:
         p.strb_reg(WZR, X25, X22)
         p.str(X25, STATE, ST_HTTP_BODY_PTR)
         p.str(X22, STATE, ST_HTTP_BODY_LEN)
+
+        p.label(".maybe_gunzip")
+        p.ldr(X1, STATE, ST_HTTP_BODY_LEN)
+        p.str(X1, STATE, ST_HTTP_WIRE_LEN)
+        if has_gzip:
+            p.ldr(X0, STATE, ST_HTTP_GZIP)
+            p.cbz(X0, ".finish_ok")
+            p.ldr(X0, STATE, ST_PTR_HTTP_BODY)
+            p.ldr(X2, STATE, ST_PTR_HTTP_RAW)      # BUF_HTTP_RAW (4 MB) is free as temp inflate dst!
+            p.mov_imm(X3, CAP_HTTP_BODY)
+            p.bl("gzip_decompress")
+            p.cmp_imm(X0, 0)
+            p.bge(".gunzip_ok")
+            p.str(XZR, STATE, ST_HTTP_GZIP)        # fallback if server lied / corrupt gzip
+            p.b(".finish_ok")
+            p.label(".gunzip_ok")
+            p.mov(X22, X0)                         # inflated len
+            p.ldr(X25, STATE, ST_PTR_HTTP_BODY)
+            p.mov(X0, X25)
+            p.ldr(X1, STATE, ST_PTR_HTTP_RAW)
+            p.mov(X2, X22)
+            p.bl("memcpy")
+            p.strb_reg(WZR, X25, X22)
+            p.str(X25, STATE, ST_HTTP_BODY_PTR)
+            p.str(X22, STATE, ST_HTTP_BODY_LEN)
 
         p.label(".finish_ok")
         p.bl("clock_ms")
