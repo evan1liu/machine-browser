@@ -33,7 +33,7 @@ from .state import (
     INP_OFF_X, INP_OFF_Y, INP_OFF_W, INP_OFF_H, INP_OFF_VLEN, INP_OFF_SUBMIT,
     INP_OFF_NAME, INP_OFF_ACTION, INP_OFF_VAL,
     ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
-    ST_URL_SCHEME, ST_LOAD_MS, ST_DRAW_CNT,
+    ST_URL_SCHEME, ST_LOAD_MS, ST_DRAW_CNT, ST_POST_PTR, ST_POST_LEN,
     ST_X11_FD, ST_X11_RID_BASE, ST_X11_RID_MASK, ST_X11_ROOT_WIN,
     ST_X11_ROOT_VIS, ST_X11_WIN_ID, ST_X11_GC_ID, ST_X11_DEPTH, ST_X11_RUNNING,
     ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_STATUS, ST_PTR_SCRATCH, ST_PTR_HISTORY,
@@ -83,6 +83,7 @@ def emit_x11(p: Program) -> None:
         "<li><a href='https://news.ycombinator.com'>Hacker News</a></li>"
         "<li><a href='https://en.wikipedia.org/wiki/AArch64#bodyContent'>Wikipedia: AArch64</a></li>"
         "<li><a href='https://lite.cnn.com'>CNN Lite News</a></li>"
+        "<li><a href='https://lite.duckduckgo.com/lite/'>DuckDuckGo Search (POST)</a></li>"
         "<li><a href='https://lobste.rs'>Lobsters Tech</a></li>"
         "<li><a href='https://example.com'>Example Domain</a></li>"
         "</ul></div>"
@@ -96,6 +97,7 @@ def emit_x11(p: Program) -> None:
         "<li><b>Arrows / Wheel</b> scroll</li>"
         "<li><b>l</b> focus URL bar</li>"
         "<li><b>/ / n</b> find in page</li>"
+        "<li><b>u</b> view HTML source</li>"
         "<li><b>&lt; / &gt; / R</b> history &amp; reload</li>"
         "<li><b>q / Esc</b> exit cleanly</li>"
         "</ul></div>"
@@ -768,7 +770,7 @@ def emit_x11(p: Program) -> None:
         p.ldrsw(X15, X13, INP_OFF_H); p.add(X14, X14, X15); p.cmp(X10, X14); p.bge(".bi_next")
         # Hit widget X12!
         p.ldr(W0, X13, INP_OFF_SUBMIT)
-        p.cbnz(W0, ".bi_submit")
+        p.tst_imm(W0, 1); p.bne(".bi_submit")
         p.str(X12, STATE, ST_INP_FOCUS)
         p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
         p.label(".bi_submit")
@@ -827,6 +829,7 @@ def emit_x11(p: Program) -> None:
         p.cmp_imm(W20, 24);  p.beq(".quit")          # q
         p.cmp_imm(W20, 61);  p.beq(".k_find_start")  # / -> interactive Find-in-Page!
         p.cmp_imm(W20, 57);  p.beq(".k_find_next")   # n -> next Find match!
+        p.cmp_imm(W20, 30);  p.beq(".k_view_src")    # u -> toggle View-Source!
         p.cmp_imm(W20, 116); p.beq(".k_down")        # Down arrow
         p.cmp_imm(W20, 44);  p.beq(".k_down")        # j
         p.cmp_imm(W20, 111); p.beq(".k_up")          # Up arrow
@@ -881,6 +884,14 @@ def emit_x11(p: Program) -> None:
         p.cmp(X0, X1); p.csel(X0, XZR, X0, "hs")
         p.bl("_x11_find_jump")
         p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        # Toggle raw HTML View-Source mode (`u` key)!
+        p.label(".k_view_src")
+        p.ldr(X0, STATE, ST_CONTENT_TYPE)
+        p.eor_imm(X0, X0, 1)
+        p.str(X0, STATE, ST_CONTENT_TYPE)
+        p.bl("html_parse_and_layout"); p.bl("render_frame"); p.bl("x11_present")
+        p.b(".ev_loop")
 
         # Interactive Find-in-Page typing mode!
         p.label(".key_find_edit")
@@ -996,22 +1007,34 @@ def emit_x11(p: Program) -> None:
         p.str(W10, X22, INP_OFF_VLEN)
         p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
 
-        # Submit HTML GET form for text input slot X0: resolve(action) + '?' + name + '=' + url_encode(val)
+        # Submit HTML GET or POST form for text input slot X0!
         p.label(".act_submit_form")
         p.ldr(X22, STATE, ST_PTR_URL_INPUT); p.add_imm(X22, X22, FORM_INP_OFF)
         p.add(X22, X22, X0, "lsl", 8)
         p.ldr(X23, STATE, ST_PTR_SCRATCH); p.add_imm(X23, X23, 0x400)  # target URL buf
         p.add_imm(X0, X22, INP_OFF_ACTION)
         p.ldrb(W1, X0, 0); p.cbnz(W1, ".sf_res")
-        p.mov(X0, X23); p.ldr(X1, STATE, ST_PTR_URL); p.bl("strcpy_end"); p.mov(X21, X0); p.b(".sf_q")
+        p.mov(X0, X23); p.ldr(X1, STATE, ST_PTR_URL); p.bl("strcpy_end"); p.mov(X21, X0); p.b(".sf_chk_post")
         p.label(".sf_res")
         p.mov(X1, X23); p.bl("resolve_url")
         p.mov(X0, X23); p.bl("strlen"); p.add(X21, X23, X0)
-        p.label(".sf_q")
+
+        p.label(".sf_chk_post")
+        p.ldr(W0, X22, INP_OFF_SUBMIT)
+        p.tst_imm(W0, 2); p.bne(".sf_do_post")
+
+        # GET: append `?name=url_encoded_val` directly to URL
         p.mov_imm(W0, ord("?")); p.strb_post(W0, X21, 1)
+        p.b(".sf_write_kv")
+
+        # POST: build `name=url_encoded_val` at BUF_SCRATCH + 0xE800 & set ST_POST_PTR/LEN!
+        p.label(".sf_do_post")
+        p.ldr(X21, STATE, ST_PTR_SCRATCH); p.mov_imm(X9, 0xE800); p.add(X21, X21, X9)
+        p.str(X21, STATE, ST_POST_PTR)
+
+        p.label(".sf_write_kv")
         p.mov(X0, X21); p.add_imm(X1, X22, INP_OFF_NAME); p.bl("strcpy_end"); p.mov(X21, X0)
         p.mov_imm(W0, ord("=")); p.strb_post(W0, X21, 1)
-        # Copy val with space -> '+' URL encoding
         p.add_imm(X9, X22, INP_OFF_VAL)
         p.label(".sf_enc")
         p.ldrb_post(W0, X9, 1); p.cbz(W0, ".sf_go")
@@ -1021,6 +1044,10 @@ def emit_x11(p: Program) -> None:
         p.strb_post(W0, X21, 1); p.b(".sf_enc")
         p.label(".sf_go")
         p.strb(WZR, X21, 0)
+        p.ldr(W0, X22, INP_OFF_SUBMIT)
+        p.tst_imm(W0, 2); p.beq(".sf_nav")
+        p.ldr(X1, STATE, ST_POST_PTR); p.sub(X0, X21, X1); p.str(X0, STATE, ST_POST_LEN)
+        p.label(".sf_nav")
         p.mov(X0, X23); p.mov_imm(X1, 1); p.bl("navigate_to"); p.bl("x11_present")
         p.b(".ev_loop")
 

@@ -118,6 +118,7 @@ LAY_VAL_BUF     = 0x0678   # 96 B
 LAY_PH_BUF      = 0x06D8   # 64 B
 LAY_FORM_ACTION = 0x0718   # 96 B (persists across <form>...</form>)
 LAY_ACT_ATTR    = 0x0778   # 96 B (current tag action= attribute)
+LAY_METHOD_BUF  = 0x07D8   # 16 B (current tag method= attribute)
 LAY_STACK_BASE  = 0x1000   # 64 * 96 bytes
 LAY_ACTIVE_HREF = 0x2800   # 256 B
 LAY_TEMP_PROPS  = 0x2900   # 128 B
@@ -150,6 +151,7 @@ LV_IN_SCRIPT    = 0x88  # u64 (1 when capturing inline <script> for JS VM!)
 LV_ANCHOR_CNT   = 0x90  # u64 count of recorded id="..." anchors
 LV_SRC_PTR      = 0x98  # raw ptr to current tag's src="..." value (zero truncation!)
 LV_SRC_LEN      = 0xA0  # raw len of current tag's src="..." value
+LV_FORM_POST    = 0xA8  # u64 1 if enclosing <form method="post">
 
 # Style stack frame (96 bytes each at LAY_STACK_BASE + depth*96)
 SF_SIZE         = 96
@@ -283,6 +285,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
     lbl_void_tags   = p.rodata(b"meta\0link\0area\0base\0col\0wbr\0source\0\0", align=1)
     lbl_hidden_tags = p.rodata(b"head\0script\0noscript\0svg\0template\0\0", align=1)
     lbl_block_divs  = p.rodata(b"div\0section\0article\0main\0header\0footer\0nav\0aside\0form\0center\0dl\0\0", align=1)
+    lbl_ac_same     = p.rodata(b"li\0p\0tr\0td\0th\0\0", align=1)
 
     # HTML tag & attribute names
     t_html       = p.cstr("html")
@@ -356,7 +359,9 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
     a_type       = p.cstr("type")
     a_value      = p.cstr("value")
     a_placeholder = p.cstr("placeholder")
+    a_method     = p.cstr("method")
     t_form       = p.cstr("form")
+    v_post       = p.cstr("post")
     v_submit     = p.cstr("submit")
     v_button     = p.cstr("button")
     v_hidden     = p.cstr("hidden")
@@ -1136,45 +1141,33 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
 
     # ==================================================================
     # css_merge_rule(dst=X0, src=X1)
-    # Merges any properties set in src.mask into dst.
+    # Compact bit-loop merging any properties set in src.mask into dst!
     # ==================================================================
+    lbl_merge_offs = p.rodata(bytes([
+        RULE_OFF_COLOR, RULE_OFF_BG, RULE_OFF_FSIZE, RULE_OFF_MAR_Y,
+        RULE_OFF_MAR_X, RULE_OFF_PAD_Y, RULE_OFF_PAD_X, RULE_OFF_BDW,
+        RULE_OFF_DISP, RULE_OFF_ALIGN, RULE_OFF_WIDTH, RULE_OFF_BOLD,
+    ]), align=4)
     with p.func("css_merge_rule"):
         p.ldr(W2, X1, RULE_OFF_MASK)
         p.cbz(W2, ".done")
         p.ldr(W3, X0, RULE_OFF_MASK)
         p.orr(W3, W3, W2)
         p.str(W3, X0, RULE_OFF_MASK)
-
-        fields = [
-            (CSS_M_COLOR, RULE_OFF_COLOR),
-            (CSS_M_BG,    RULE_OFF_BG),
-            (CSS_M_FSIZE, RULE_OFF_FSIZE),
-            (CSS_M_MAR_Y, RULE_OFF_MAR_Y),
-            (CSS_M_MAR_X, RULE_OFF_MAR_X),
-            (CSS_M_PAD_Y, RULE_OFF_PAD_Y),
-            (CSS_M_PAD_X, RULE_OFF_PAD_X),
-            (CSS_M_DISP,  RULE_OFF_DISP),
-            (CSS_M_ALIGN, RULE_OFF_ALIGN),
-            (CSS_M_WIDTH, RULE_OFF_WIDTH),
-            (CSS_M_BOLD,  RULE_OFF_BOLD),
-        ]
-        for bit, off in fields:
-            sk = p.fresh("cm")
-            p.tst_imm(W2, bit)
-            p.beq(sk)
-            p.ldr(W4, X1, off)
-            p.str(W4, X0, off)
-            p.label(sk)
-
-        sk_bd = p.fresh("cmbd")
-        p.tst_imm(W2, CSS_M_BD)
-        p.beq(sk_bd)
-        p.ldr(W4, X1, RULE_OFF_BDW)
-        p.str(W4, X0, RULE_OFF_BDW)
-        p.ldr(W4, X1, RULE_OFF_BDCOL)
-        p.str(W4, X0, RULE_OFF_BDCOL)
-        p.label(sk_bd)
-
+        p.adr(X5, lbl_merge_offs)
+        p.mov_imm(X6, 0)
+        p.label(".mloop")
+        p.cmp_imm(X6, 12); p.bhs(".chk_bdcol")
+        p.lsr(W7, W2, W6)
+        p.tbz(W7, 0, ".mnext")
+        p.ldrb_reg(W8, X5, X6)
+        p.ldr_reg(W4, X1, X8)
+        p.str_reg(W4, X0, X8)
+        p.label(".mnext")
+        p.add_imm(X6, X6, 1); p.b(".mloop")
+        p.label(".chk_bdcol")
+        p.tst_imm(W2, CSS_M_BD); p.beq(".done")
+        p.ldr(W4, X1, RULE_OFF_BDCOL); p.str(W4, X0, RULE_OFF_BDCOL)
         p.label(".done")
         p.ret()
 
@@ -1754,9 +1747,13 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.cmp_imm(W0, 32); p.blo(".pre_loop")
         p.cmp_imm(W0, 126); p.bhi(".pre_loop")
         p.label(".pre_put")
-        p.cmp_imm(X24, 200); p.blo(".pre_st")
+        p.cmp_imm(X24, 145); p.blo(".pre_st")
+        p.mov(W25, W0)
         p.mov(X0, X23); p.mov(X1, X24); p.mov_imm(X2, 0); p.bl("_lay_emit_word")
+        p.str(XZR, X21, LV_AT_LINE_START)
+        p.mov_imm(X0, 0); p.bl("_lay_newline")
         p.mov_imm(X24, 0)
+        p.mov(W0, W25)
         p.label(".pre_st")
         p.strb_reg(W0, X23, X24)
         p.add_imm(X24, X24, 1)
@@ -1868,7 +1865,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         for off in (
             LAY_ID_BUF, LAY_CLASS_BUF, LAY_STYLE_BUF, LAY_HREF_BUF,
             LAY_BGATTR_BUF, LAY_ALT_BUF, LAY_SRC_BUF,
-            LAY_NAME_BUF, LAY_TYPE_BUF, LAY_VAL_BUF, LAY_PH_BUF, LAY_ACT_ATTR,
+            LAY_NAME_BUF, LAY_TYPE_BUF, LAY_VAL_BUF, LAY_PH_BUF, LAY_ACT_ATTR, LAY_METHOD_BUF,
         ):
             p.mov_imm(X9, off)
             p.strb_reg(WZR, X23, X9)
@@ -1959,6 +1956,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
             (a_type,        4, LAY_TYPE_BUF,    20),
             (a_value,       5, LAY_VAL_BUF,     90),
             (a_placeholder, 11, LAY_PH_BUF,     60),
+            (a_method,      6, LAY_METHOD_BUF,  14),
         ]
         for albl, alen, dst_off, max_len in attr_targets:
             nxt = p.fresh("na")
@@ -2103,11 +2101,15 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.adr(X0, s_img_close); p.mov_imm(X1, 1); p.mov_imm(X2, 0); p.bl("_lay_emit_word")
         p.b(".done")
 
-        # --- <form action="...">: capture action URL and push block normally ---
+        # --- <form action="..." method="get|post">: capture action & method ---
         p.label(".tag_form")
         p.mov_imm(X9, LAY_FORM_ACTION); p.add(X0, X23, X9)
         p.mov_imm(X9, LAY_ACT_ATTR);    p.add(X1, X23, X9)
         p.bl("strcpy_end")
+        p.mov_imm(X9, LAY_METHOD_BUF); p.add(X0, X23, X9)
+        p.adr(X1, v_post); p.mov_imm(X2, 4); p.bl("strncasecmp")
+        p.cmp_imm(X0, 0); p.cset(X0, "eq")
+        p.str(X0, X24, LV_FORM_POST)
         p.b(".push_element")
 
         # --- <input type="text|search|submit">: render interactive widget + register hit rect! ---
@@ -2198,7 +2200,10 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.ldr(X9, SP, 0); p.ldr(X10, SP, 8)
         p.str(W9, X27, INP_OFF_X); p.str(W10, X27, INP_OFF_Y)
         p.str(W25, X27, INP_OFF_W); p.mov_imm(W0, 30); p.str(W0, X27, INP_OFF_H)
-        p.str(W26, X27, INP_OFF_SUBMIT)
+        # INP_OFF_SUBMIT flags: bit 0 = is_submit, bit 1 = is_post!
+        p.ldr(X0, X24, LV_FORM_POST)
+        p.orr(W0, W26, W0, "lsl", 1)
+        p.str(W0, X27, INP_OFF_SUBMIT)
         # Name (default "q" if empty)
         p.mov_imm(X9, LAY_NAME_BUF); p.add(X1, X23, X9); p.ldrb(W0, X1, 0)
         p.cbnz(W0, ".inp_nm"); p.adr(X1, s_def_q)
@@ -2234,12 +2239,9 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov(X0, X26); p.adr(X1, t_dd); p.bl("strcmp"); p.cbz(X0, ".do_ac")
         p.b(".no_autoclose")
         p.label(".ac_same")
-        for st in (t_li, t_p, t_tr, t_td, t_th):
-            nxt_ac = p.fresh("ac")
-            p.mov(X0, X19); p.adr(X1, st); p.bl("strcmp"); p.cbnz(X0, nxt_ac)
-            p.mov(X0, X26); p.adr(X1, st); p.bl("strcmp"); p.cbz(X0, ".do_ac")
-            p.b(".no_autoclose")
-            p.label(nxt_ac)
+        p.mov(X0, X19); p.mov(X1, X26); p.bl("strcmp"); p.cbnz(X0, ".no_autoclose")
+        p.mov(X0, X19); p.adr(X1, lbl_ac_same); p.bl("_in_tag_list")
+        p.cbnz(X0, ".do_ac")
         p.b(".no_autoclose")
         p.label(".do_ac")
         p.mov(X0, X26)

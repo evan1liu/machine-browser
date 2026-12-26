@@ -133,6 +133,8 @@ ST_PTR_HTTP_RAW    = 0x268
 ST_PTR_HTTP_BODY   = 0x270
 ST_PTR_FB          = 0x278
 ST_PTR_IMG_POOL    = 0x280
+ST_POST_PTR        = 0x288  # optional HTTP POST body ptr (0 = GET)
+ST_POST_LEN        = 0x290  # optional HTTP POST body byte length (0 = GET)
 
 # Mode enum
 MODE_X11         = 0

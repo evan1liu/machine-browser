@@ -26,6 +26,7 @@ from .state import (
     ST_HTTP_STATUS, ST_HTTP_RAW_LEN, ST_HTTP_BODY_LEN, ST_HTTP_BODY_PTR,
     ST_HTTP_CHUNKED, ST_HTTP_CLEN, ST_HTTP_GZIP, ST_HTTP_WIRE_LEN, ST_REDIRECT_CNT,
     ST_NET_FD, ST_NET_IS_TLS, ST_IS_HTTPS, ST_CONTENT_TYPE,
+    ST_POST_PTR, ST_POST_LEN,
     CAP_HTTP_RAW, CAP_HTTP_BODY,
 )
 
@@ -41,14 +42,18 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
     s_file_pfx    = p.cstr("file://")
     s_slash       = p.cstr("/")
     s_get         = p.cstr("GET ")
+    s_post        = p.cstr("POST ")
     s_http11      = p.cstr(" HTTP/1.1\r\nHost: ")
     enc_hdr       = "Accept-Encoding: gzip, identity\r\n" if has_gzip else "Accept-Encoding: identity\r\n"
-    s_req_tail    = p.cstr(
+    s_req_mid     = p.cstr(
         "\r\nUser-Agent: AArch64-MachineBrowser/1.0 (Linux aarch64; PureMachineCode)\r\n"
         "Accept: text/html,text/plain,*/*\r\n"
         + enc_hdr +
-        "Connection: close\r\n\r\n"
+        "Connection: close\r\n"
     )
+    s_post_hdr    = p.cstr("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ")
+    s_crlf2       = p.cstr("\r\n\r\n")
+    s_crlf        = p.cstr("\r\n")
     s_clen_hdr    = p.cstr("content-length:")
     s_te_hdr      = p.cstr("transfer-encoding:")
     s_chunked     = p.cstr("chunked")
@@ -1174,11 +1179,13 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.mov_imm(X0, 1)
         p.str(X0, STATE, ST_NET_IS_TLS)
 
-        # Build HTTP/1.1 GET request in BUF_SCRATCH
+        # Build HTTP/1.1 GET or POST request in BUF_SCRATCH
         p.label(".build_req")
         p.ldr(X20, STATE, ST_PTR_SCRATCH)
         p.mov(X0, X20)
-        p.adr(X1, s_get)
+        p.ldr(X2, STATE, ST_POST_LEN)
+        p.adr(X1, s_get); p.adr(X3, s_post)
+        p.cmp_imm(X2, 0); p.csel(X1, X3, X1, "ne")
         p.bl("strcpy_end")
         p.ldr(X1, STATE, ST_PTR_PATH)
         p.bl("strcpy_end")
@@ -1208,9 +1215,25 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
 
         p.label(".req_tail")
         p.mov(X0, X21)
-        p.adr(X1, s_req_tail)
+        p.adr(X1, s_req_mid)
         p.bl("strcpy_end")
-        p.sub(X22, X0, X20)            # X22 = request length
+        p.mov(X21, X0)
+        p.ldr(X23, STATE, ST_POST_LEN)
+        p.cbz(X23, ".req_get_end")
+        # Append POST Content-Type + Content-Length + \r\n\r\n + body, then consume ST_POST_LEN!
+        p.mov(X0, X21); p.adr(X1, s_post_hdr); p.bl("strcpy_end"); p.mov(X21, X0)
+        p.mov(X1, X23); p.bl("itoa_u64"); p.add(X21, X21, X0)
+        p.mov(X0, X21); p.adr(X1, s_crlf2); p.bl("strcpy_end"); p.mov(X21, X0)
+        p.ldr(X1, STATE, ST_POST_PTR); p.mov(X2, X23); p.bl("memcpy")
+        p.add(X21, X21, X23)
+        p.str(XZR, STATE, ST_POST_LEN)
+        p.b(".req_send")
+
+        p.label(".req_get_end")
+        p.mov(X0, X21); p.adr(X1, s_crlf); p.bl("strcpy_end"); p.mov(X21, X0)
+
+        p.label(".req_send")
+        p.sub(X22, X21, X20)           # X22 = total request length
 
         # Send HTTP request
         p.mov(X0, X20)

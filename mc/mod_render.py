@@ -539,7 +539,7 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.label(".inp_ol_loop")
         p.cmp(X25, X24); p.bhs(".draw_scrollbar")
         p.add(X26, X23, X25, "lsl", 8)
-        p.ldr(W0, X26, INP_OFF_SUBMIT); p.cbnz(W0, ".inp_ol_next")
+        p.ldr(W0, X26, INP_OFF_SUBMIT); p.tst_imm(W0, 1); p.bne(".inp_ol_next")
         p.ldr(X9, STATE, ST_INP_FOCUS)
         p.ldr(W10, X26, INP_OFF_VLEN)
         p.cmp(X25, X9); p.beq(".inp_ol_draw")
