@@ -16,6 +16,8 @@ from mc.mod_runtime import emit_runtime
 from mc.mod_crypto import emit_crypto
 from mc.mod_tls import emit_tls
 from mc.mod_net import emit_net
+from mc.mod_img import emit_img
+from mc.mod_js import emit_js
 from mc.mod_html import emit_html_css
 from mc.mod_render import emit_render
 from mc.mod_x11 import emit_x11
@@ -33,7 +35,9 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
         emit_crypto(p)
         emit_tls(p)
     emit_net(p, has_tls=has_tls)
-    emit_html_css(p)
+    emit_img(p)
+    emit_js(p)
+    emit_html_css(p, has_img=True, has_js=True)
     emit_render(p, bin_size_val=bin_size_val)
     emit_x11(p)
 

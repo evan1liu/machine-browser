@@ -1,0 +1,872 @@
+"""Stage 5C: Pure AArch64 Machine-Code Inline Image Decoder (PNG + RFC 1951 Inflate + BMP + Base64!).
+
+ZERO libpng, ZERO zlib, ZERO libjpeg, ZERO libc!
+Implements completely in hand-encoded 32-bit ARMv8-A machine code:
+  1. Base64 decoder (for `data:image/png;base64,...` and `data:image/bmp;base64,...`)
+  2. RFC 1951 DEFLATE Inflate (BTYPE=0 stored, BTYPE=1 fixed Huffman, BTYPE=2 dynamic Huffman)
+  3. Full PNG decoder (IHDR, PLTE, multi-IDAT, all 5 scanline filters None/Sub/Up/Avg/Paeth,
+     ColorTypes 0=Gray, 2=RGB, 3=Palette, 4=GrayA, 6=RGBA with alpha blending onto ST_PAGE_BG!)
+  4. 24-bit & 32-bit uncompressed BMP decoder (bottom-up and top-down)
+"""
+
+from __future__ import annotations
+import struct
+from .arch64 import (
+    X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15,
+    X16, X17, X19, X20, X21, X22, X23, X24, X25, X26, X27, STATE, SP, XZR,
+    W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15,
+    W19, W20, W21, W22, W23, W24, W25, W26, W27, WZR,
+)
+from .program import Program
+from .syscalls import SYS_openat, SYS_read, SYS_close, AT_FDCWD, O_RDONLY
+from .state import (
+    ST_PTR_IMG_POOL, ST_IMG_POOL_POS, ST_PAGE_BG, ST_PTR_PATH,
+    ST_URL_SCHEME, ST_URL_PORT, ST_PTR_URL, ST_PTR_HOST,
+    ST_NET_FD, ST_NET_IS_TLS, ST_PTR_SCRATCH,
+)
+
+# Partition of BUF_IMG_POOL (5 MB = 0x500000):
+#   0x000000 .. 0x2FFFFF (3 MB): persistent decoded 32bpp XRGB images for current page
+#   0x300000 .. 0x37FFFF (512 KB): temp raw downloaded/decoded image file bytes
+#   0x380000 .. 0x3FFFFF (512 KB): temp concatenated PNG IDAT stream
+#   0x400000 .. 0x4EFFFF (960 KB): temp inflated PNG raw scanlines
+#   0x4F0000 .. 0x4FFFFF (64 KB):  temp Huffman tables + PLTE palette + inflate state
+CAP_IMG_PIXELS = 0x300000
+IMG_TMP_FILE   = 0x300000
+IMG_TMP_IDAT   = 0x380000
+IMG_TMP_RAW    = 0x400000
+IMG_TMP_WORK   = 0x4F0000
+
+# Offsets inside IMG_TMP_WORK (64 KB):
+#   0x0000: Inflate bit-reader state (32 B): [0]=src_cur, [8]=src_end, [16]=bit_buf, [24]=bit_cnt
+#   0x0020: litlen Huffman table (640 B): counts[16]*2 (32B) + symbols[288]*2 (576B)
+#   0x02A0: dist Huffman table (128 B):   counts[16]*2 (32B) + symbols[32]*2 (64B)
+#   0x0320: codelen Huffman table (128 B)
+#   0x03A0: temp lengths[336] (u8 array)
+#   0x0500: PLTE palette[768] (256 * 3 RGB)
+INF_SRC_CUR  = 0x0000
+INF_SRC_END  = 0x0008
+INF_BIT_BUF  = 0x0010
+INF_BIT_CNT  = 0x0018
+INF_LIT_TBL  = 0x0020
+INF_DST_TBL  = 0x02A0
+INF_CL_TBL   = 0x0320
+INF_LENS_BUF = 0x03A0
+PNG_PLTE_BUF = 0x0500
+
+# RFC 1951 Length/Distance tables
+LEN_BASE = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+]
+LEN_EXTRA = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+]
+DIST_BASE = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+]
+DIST_EXTRA = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+]
+CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+
+def emit_img(p: Program) -> None:
+    """Emit base64, RFC 1951 Inflate, PNG decoder, BMP decoder, and image loader."""
+
+    lbl_len_base   = p.rodata(struct.pack(f"<{len(LEN_BASE)}H", *LEN_BASE), align=2, name="inf_len_base")
+    lbl_len_extra  = p.rodata(bytes(LEN_EXTRA), align=1, name="inf_len_extra")
+    lbl_dist_base  = p.rodata(struct.pack(f"<{len(DIST_BASE)}H", *DIST_BASE), align=2, name="inf_dist_base")
+    lbl_dist_extra = p.rodata(bytes(DIST_EXTRA), align=1, name="inf_dist_extra")
+    lbl_cl_order   = p.rodata(bytes(CL_ORDER), align=1, name="inf_cl_order")
+    lbl_png_sig    = p.rodata(b"\x89PNG\r\n\x1a\n", align=8, name="png_signature")
+    s_data_pfx     = p.cstr("data:")
+    s_b64_marker   = p.cstr(";base64,")
+    s_file_pfx     = p.cstr("file://")
+
+    # ==================================================================
+    # base64_decode(src=X0, src_len=X1, dst=X2, dst_cap=X3) -> X0: decoded len
+    # ==================================================================
+    with p.func("base64_decode"):
+        p.mov(X4, X0)                  # cur
+        p.add(X5, X0, X1)              # end
+        p.mov(X6, X2)                  # dst start
+        p.mov(X7, X2)                  # dst cur
+        p.add(X8, X2, X3)              # dst end
+        p.mov_imm(W9, 0)               # bit acc
+        p.mov_imm(W10, 0)              # bit count
+
+        p.label(".loop")
+        p.cmp(X4, X5); p.bhs(".done")
+        p.ldrb_post(W11, X4, 1)
+        p.cmp_imm(W11, ord("=")); p.beq(".done")
+        # Map A-Z -> 0..25, a-z -> 26..51, 0-9 -> 52..61, '+' -> 62, '/' -> 63
+        p.sub_imm(W12, W11, ord("A")); p.cmp_imm(W12, 25); p.bls(".got")
+        p.sub_imm(W12, W11, ord("a")); p.cmp_imm(W12, 25); p.bhi(".try_d")
+        p.add_imm(W12, W12, 26); p.b(".got")
+        p.label(".try_d")
+        p.sub_imm(W12, W11, ord("0")); p.cmp_imm(W12, 9); p.bhi(".try_sym")
+        p.add_imm(W12, W12, 52); p.b(".got")
+        p.label(".try_sym")
+        p.cmp_imm(W11, ord("+")); p.bne(".try_sl")
+        p.mov_imm(W12, 62); p.b(".got")
+        p.label(".try_sl")
+        p.cmp_imm(W11, ord("/")); p.bne(".loop")
+        p.mov_imm(W12, 63)
+
+        p.label(".got")
+        p.lsl_imm(W9, W9, 6)
+        p.orr(W9, W9, W12)
+        p.add_imm(W10, W10, 6)
+        p.cmp_imm(W10, 8); p.blo(".loop")
+        p.sub_imm(W10, W10, 8)
+        p.cmp(X7, X8); p.bhs(".done")
+        p.lsr(W13, W9, W10)
+        p.strb_post(W13, X7, 1)
+        p.b(".loop")
+
+        p.label(".done")
+        p.sub(X0, X7, X6)
+        p.ret()
+
+    # ==================================================================
+    # RFC 1951 DEFLATE Inflate helpers (work ptr in X27 = IMG_POOL + IMG_TMP_WORK)
+    # ==================================================================
+
+    # _inf_read_bits(work=X0, nbits=X1) -> X0: bits (LSB-first)
+    with p.func("_inf_read_bits"):
+        p.ldr(X2, X0, INF_BIT_BUF)
+        p.ldr(X3, X0, INF_BIT_CNT)
+        p.ldr(X4, X0, INF_SRC_CUR)
+        p.ldr(X5, X0, INF_SRC_END)
+        p.label(".fill")
+        p.cmp(X3, X1); p.bhs(".have")
+        p.cmp(X4, X5); p.bhs(".have")
+        p.ldrb_post(W6, X4, 1)
+        p.lsl(X6, X6, X3)
+        p.orr(X2, X2, X6)
+        p.add_imm(X3, X3, 8)
+        p.b(".fill")
+        p.label(".have")
+        p.mov_imm(X6, 1)
+        p.lsl(X6, X6, X1)
+        p.sub_imm(X6, X6, 1)           # mask = (1 << n) - 1
+        p.and_(X7, X2, X6)             # result
+        p.lsr(X2, X2, X1)
+        p.subs(X3, X3, X1)
+        p.csel(X3, XZR, X3, "lt")
+        p.str(X2, X0, INF_BIT_BUF)
+        p.str(X3, X0, INF_BIT_CNT)
+        p.str(X4, X0, INF_SRC_CUR)
+        p.mov(X0, X7)
+        p.ret()
+
+    # _huff_build(tbl=X0, lengths=X1, num_syms=X2)
+    # tbl: counts[16]*u16 at +0 (32B), symbols[N]*u16 at +32
+    with p.func("_huff_build"):
+        p.prologue([X19], stack_bytes=48)  # [SP+0..31] = offsets[16]*u16
+        # Zero counts[16]
+        p.stp(XZR, XZR, X0, 0); p.stp(XZR, XZR, X0, 16)
+        # Count lengths
+        p.mov_imm(X3, 0)
+        p.label(".cloop")
+        p.cmp(X3, X2); p.bhs(".prefix")
+        p.ldrb_reg(W4, X1, X3)         # len (0..15)
+        p.cbz(W4, ".cnext")
+        p.ldrh_reg(W5, X0, X4, scaled=True)
+        p.add_imm(W5, W5, 1)
+        p.strh_reg(W5, X0, X4, scaled=True)
+        p.label(".cnext")
+        p.add_imm(X3, X3, 1); p.b(".cloop")
+
+        # Prefix sums into offsets[1..15] at SP
+        p.label(".prefix")
+        p.strh(WZR, SP, 0)
+        p.mov_imm(X3, 1)               # len = 1..15
+        p.mov_imm(W4, 0)               # sum
+        p.label(".ploop")
+        p.strh_reg(W4, SP, X3, scaled=True)
+        p.ldrh_reg(W5, X0, X3, scaled=True)
+        p.add(W4, W4, W5)
+        p.add_imm(X3, X3, 1)
+        p.cmp_imm(X3, 16); p.blo(".ploop")
+
+        # Fill symbols[offsets[len]++] = sym
+        p.add_imm(X6, X0, 32)          # symbols[] base
+        p.mov_imm(X3, 0)
+        p.label(".sloop")
+        p.cmp(X3, X2); p.bhs(".done")
+        p.ldrb_reg(W4, X1, X3)         # len
+        p.cbz(W4, ".snext")
+        p.ldrh_reg(W5, SP, X4, scaled=True)   # off = offsets[len]
+        p.strh_reg(W3, X6, X5, scaled=True)   # symbols[off] = sym
+        p.add_imm(W5, W5, 1)
+        p.strh_reg(W5, SP, X4, scaled=True)
+        p.label(".snext")
+        p.add_imm(X3, X3, 1); p.b(".sloop")
+
+        p.label(".done")
+        p.epilogue([X19], stack_bytes=48)
+
+    # _huff_decode(work=X0, tbl=X1) -> X0: decoded symbol or -1
+    with p.func("_huff_decode"):
+        p.prologue([X19, X20, X21, X22, X23, X24])
+        p.mov(X19, X0)                 # work
+        p.mov(X20, X1)                 # tbl
+        p.mov_imm(X21, 0)              # code = 0
+        p.mov_imm(X22, 0)              # first = 0
+        p.mov_imm(X23, 0)              # index = 0
+        p.mov_imm(X24, 1)              # len = 1..15
+
+        p.label(".loop")
+        p.mov(X0, X19); p.mov_imm(X1, 1); p.bl("_inf_read_bits")
+        p.orr(X21, X0, X21, "lsl", 1)  # code = (code << 1) | bit
+        p.ldrh_reg(W2, X20, X24, scaled=True)  # count = counts[len]
+        p.add(X3, X22, X2)             # first + count
+        p.cmp(X21, X3); p.bge(".next")
+        # Found: symbols[index + (code - first)]
+        p.sub(X4, X21, X22)
+        p.add(X4, X4, X23)
+        p.add_imm(X5, X20, 32)
+        p.ldrh_reg(W0, X5, X4, scaled=True)
+        p.b(".done")
+
+        p.label(".next")
+        p.add(X23, X23, X2)            # index += count
+        p.add(X22, X22, X2)
+        p.lsl_imm(X22, X22, 1)         # first = (first + count) << 1
+        p.add_imm(X24, X24, 1)
+        p.cmp_imm(X24, 16); p.blo(".loop")
+        p.mov_imm(X0, -1)
+
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24])
+
+    # deflate_inflate(src=X0, src_len=X1, dst=X2, dst_cap=X3) -> X0: inflated len or -1
+    with p.func("deflate_inflate"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=32)
+        p.mov(X19, X2)                 # dst_start
+        p.mov(X20, X2)                 # dst_cur
+        p.add(X21, X2, X3)             # dst_end
+
+        p.ldr(X27, STATE, ST_PTR_IMG_POOL)
+        p.mov_imm(X9, IMG_TMP_WORK)
+        p.add(X27, X27, X9)            # X27 = work base
+
+        p.str(X0, X27, INF_SRC_CUR)
+        p.add(X9, X0, X1); p.str(X9, X27, INF_SRC_END)
+        p.str(XZR, X27, INF_BIT_BUF)
+        p.str(XZR, X27, INF_BIT_CNT)
+
+        p.label(".blk_loop")
+        p.mov(X0, X27); p.mov_imm(X1, 1); p.bl("_inf_read_bits")
+        p.mov(X22, X0)                 # X22 = bfinal
+        p.mov(X0, X27); p.mov_imm(X1, 2); p.bl("_inf_read_bits")
+        p.cmp_imm(X0, 0); p.beq(".btype0")
+        p.cmp_imm(X0, 1); p.beq(".btype1")
+        p.cmp_imm(X0, 2); p.beq(".btype2")
+        p.b(".err")
+
+        # --- BTYPE 0: Stored uncompressed block ---
+        p.label(".btype0")
+        # Byte-align: discard remaining bits in current byte (keep whole bytes in bit_buf? simpler: rewind src_cur by bit_cnt>>3!)
+        p.ldr(X3, X27, INF_BIT_CNT)
+        p.lsr_imm(X4, X3, 3)
+        p.ldr(X5, X27, INF_SRC_CUR)
+        p.sub(X5, X5, X4)
+        p.str(XZR, X27, INF_BIT_BUF)
+        p.str(XZR, X27, INF_BIT_CNT)
+        p.ldr(X6, X27, INF_SRC_END)
+        p.add_imm(X7, X5, 4); p.cmp(X7, X6); p.bhi(".err")
+        p.ldrb(W8, X5, 0); p.ldrb(W9, X5, 1)
+        p.orr(W8, W8, W9, "lsl", 8)    # X8 = len
+        p.add_imm(X5, X5, 4)
+        p.add(X7, X5, X8); p.cmp(X7, X6); p.bhi(".err")
+        p.add(X9, X20, X8); p.cmp(X9, X21); p.bhi(".err")
+        p.str(X7, X27, INF_SRC_CUR)
+        p.str(X8, SP, 0)
+        p.mov(X0, X20); p.mov(X1, X5); p.mov(X2, X8); p.bl("memcpy")
+        p.ldr(X8, SP, 0)
+        p.add(X20, X20, X8)
+        p.b(".blk_next")
+
+        # --- BTYPE 1: Fixed Huffman ---
+        p.label(".btype1")
+        p.add_imm(X23, X27, INF_LENS_BUF)
+        # 0..143 -> 8, 144..255 -> 9, 256..279 -> 7, 280..287 -> 8
+        p.mov_imm(X3, 0)
+        p.label(".f1")
+        p.mov_imm(W4, 8)
+        p.cmp_imm(X3, 144); p.blo(".f1s")
+        p.mov_imm(W4, 9)
+        p.cmp_imm(X3, 256); p.blo(".f1s")
+        p.mov_imm(W4, 7)
+        p.cmp_imm(X3, 280); p.blo(".f1s")
+        p.mov_imm(W4, 8)
+        p.label(".f1s")
+        p.strb_reg(W4, X23, X3)
+        p.add_imm(X3, X3, 1); p.cmp_imm(X3, 288); p.blo(".f1")
+        p.add_imm(X0, X27, INF_LIT_TBL); p.mov(X1, X23); p.mov_imm(X2, 288); p.bl("_huff_build")
+        # dist 0..31 -> 5
+        p.mov(X0, X23); p.mov_imm(X1, 5); p.mov_imm(X2, 32); p.bl("memset")
+        p.add_imm(X0, X27, INF_DST_TBL); p.mov(X1, X23); p.mov_imm(X2, 32); p.bl("_huff_build")
+        p.b(".decode_huff")
+
+        # --- BTYPE 2: Dynamic Huffman ---
+        p.label(".btype2")
+        p.mov(X0, X27); p.mov_imm(X1, 5); p.bl("_inf_read_bits"); p.add_imm(X23, X0, 257)  # hlit
+        p.mov(X0, X27); p.mov_imm(X1, 5); p.bl("_inf_read_bits"); p.add_imm(X24, X0, 1)    # hdist
+        p.mov(X0, X27); p.mov_imm(X1, 4); p.bl("_inf_read_bits"); p.add_imm(X25, X0, 4)    # hclen
+
+        # Read hclen 3-bit code-length code lengths in CL_ORDER
+        p.add_imm(X26, X27, INF_LENS_BUF)
+        p.mov(X0, X26); p.mov_imm(X1, 0); p.mov_imm(X2, 32); p.bl("memset")
+        p.str(X19, SP, 0)              # save dst_start!
+        p.mov_imm(X19, 0)
+        p.label(".cl_rd")
+        p.cmp(X19, X25); p.bhs(".cl_bld")
+        p.mov(X0, X27); p.mov_imm(X1, 3); p.bl("_inf_read_bits")
+        p.adr(X1, lbl_cl_order)
+        p.ldrb_reg(W2, X1, X19)
+        p.strb_reg(W0, X26, X2)
+        p.add_imm(X19, X19, 1); p.b(".cl_rd")
+
+        p.label(".cl_bld")
+        p.add_imm(X0, X27, INF_CL_TBL); p.mov(X1, X26); p.mov_imm(X2, 19); p.bl("_huff_build")
+
+        # Decode hlit + hdist code lengths into INF_LENS_BUF[0..total-1]
+        p.add(X25, X23, X24)           # total = hlit + hdist
+        p.mov_imm(X19, 0)              # idx = 0
+        p.label(".dl_loop")
+        p.cmp(X19, X25); p.bhs(".dl_done")
+        p.mov(X0, X27); p.add_imm(X1, X27, INF_CL_TBL); p.bl("_huff_decode")
+        p.cmp_imm(X0, 0); p.blt(".err_pop")
+        p.cmp_imm(X0, 16); p.bhs(".dl_rle")
+        p.strb_reg(W0, X26, X19)
+        p.add_imm(X19, X19, 1)
+        p.b(".dl_loop")
+
+        p.label(".dl_rle")
+        p.cmp_imm(X0, 16); p.bne(".dl_17")
+        p.cbz(X19, ".err_pop")
+        p.sub_imm(X1, X19, 1); p.ldrb_reg(W2, X26, X1)  # prev len
+        p.str(X2, SP, 8)
+        p.mov(X0, X27); p.mov_imm(X1, 2); p.bl("_inf_read_bits")
+        p.add_imm(X3, X0, 3)           # rep = 3..6
+        p.ldr(X2, SP, 8); p.b(".dl_fill")
+
+        p.label(".dl_17")
+        p.cmp_imm(X0, 17); p.bne(".dl_18")
+        p.mov(X0, X27); p.mov_imm(X1, 3); p.bl("_inf_read_bits")
+        p.add_imm(X3, X0, 3); p.mov_imm(W2, 0); p.b(".dl_fill")
+
+        p.label(".dl_18")
+        p.mov(X0, X27); p.mov_imm(X1, 7); p.bl("_inf_read_bits")
+        p.add_imm(X3, X0, 11); p.mov_imm(W2, 0)
+
+        p.label(".dl_fill")
+        p.cbz(X3, ".dl_loop")
+        p.cmp(X19, X25); p.bhs(".err_pop")
+        p.strb_reg(W2, X26, X19)
+        p.add_imm(X19, X19, 1)
+        p.sub_imm(X3, X3, 1)
+        p.b(".dl_fill")
+
+        p.label(".dl_done")
+        p.ldr(X19, SP, 0)              # restore X19 = dst_start!
+        p.add_imm(X0, X27, INF_LIT_TBL); p.mov(X1, X26); p.mov(X2, X23); p.bl("_huff_build")
+        p.add_imm(X0, X27, INF_DST_TBL); p.add(X1, X26, X23); p.mov(X2, X24); p.bl("_huff_build")
+
+        # --- Decode Huffman Symbols (Literals & LZ77 Back-references) ---
+        p.label(".decode_huff")
+        p.label(".h_sym")
+        p.mov(X0, X27); p.add_imm(X1, X27, INF_LIT_TBL); p.bl("_huff_decode")
+        p.cmp_imm(X0, 0); p.blt(".err")
+        p.cmp_imm(X0, 256); p.bhs(".h_ctrl")
+        p.cmp(X20, X21); p.bhs(".err")
+        p.strb_post(W0, X20, 1)
+        p.b(".h_sym")
+
+        p.label(".h_ctrl")
+        p.cmp_imm(X0, 256); p.beq(".blk_next")  # end of block!
+        p.sub_imm(X23, X0, 257)        # len_idx 0..28
+        p.cmp_imm(X23, 29); p.bhs(".err")
+        p.adr(X1, lbl_len_base);  p.ldrh_reg(W24, X1, X23, scaled=True)  # base length
+        p.adr(X1, lbl_len_extra); p.ldrb_reg(W1, X1, X23)                # extra bits
+        p.cbz(W1, ".got_len")
+        p.mov(X0, X27); p.bl("_inf_read_bits")
+        p.add(X24, X24, X0)            # X24 = match length
+
+        p.label(".got_len")
+        p.mov(X0, X27); p.add_imm(X1, X27, INF_DST_TBL); p.bl("_huff_decode")
+        p.cmp_imm(X0, 0); p.blt(".err")
+        p.cmp_imm(X0, 30); p.bhs(".err")
+        p.mov(X25, X0)
+        p.adr(X1, lbl_dist_base);  p.ldrh_reg(W26, X1, X25, scaled=True)
+        p.adr(X1, lbl_dist_extra); p.ldrb_reg(W1, X1, X25)
+        p.cbz(W1, ".got_dist")
+        p.mov(X0, X27); p.bl("_inf_read_bits")
+        p.add(X26, X26, X0)            # X26 = distance
+
+        p.label(".got_dist")
+        # Bounds check: dst_cur - dist >= dst_start and dst_cur + len <= dst_end
+        p.sub(X2, X20, X19)
+        p.cmp(X26, X2); p.bhi(".err")
+        p.add(X3, X20, X24)
+        p.cmp(X3, X21); p.bhi(".err")
+        # Byte-by-byte LZ77 copy (handles overlapping distance < length cleanly!)
+        p.sub(X4, X20, X26)
+        p.label(".lz_cpy")
+        p.ldrb_post(W0, X4, 1)
+        p.strb_post(W0, X20, 1)
+        p.subs_imm(X24, X24, 1)
+        p.bne(".lz_cpy")
+        p.b(".h_sym")
+
+        p.label(".blk_next")
+        p.cbz(X22, ".blk_loop")
+
+        p.sub(X0, X20, X19)
+        p.b(".done")
+
+        p.label(".err_pop")
+        p.ldr(X19, SP, 0)
+        p.label(".err")
+        p.mov_imm(X0, -1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=32)
+
+    # ==================================================================
+    # _paeth(a=W0, b=W1, c=W2) -> W0: Paeth predictor (RFC 2083 §6.6)
+    # ==================================================================
+    with p.func("_paeth"):
+        p.add(W3, W0, W1)
+        p.sub(W3, W3, W2)              # p = a + b - c
+        p.subs(W4, W3, W0); p.csneg(W4, W4, W4, "pl")  # pa = |p - a|
+        p.subs(W5, W3, W1); p.csneg(W5, W5, W5, "pl")  # pb = |p - b|
+        p.subs(W6, W3, W2); p.csneg(W6, W6, W6, "pl")  # pc = |p - c|
+        p.cmp(W4, W5); p.bgt(".try_b")
+        p.cmp(W4, W6); p.bgt(".ret_c")
+        p.ret()                        # W0 = a
+        p.label(".try_b")
+        p.cmp(W5, W6); p.bgt(".ret_c")
+        p.mov(W0, W1); p.ret()
+        p.label(".ret_c")
+        p.mov(W0, W2); p.ret()
+
+    # ==================================================================
+    # decode_png(src=X0, src_len=X1) -> X0: ptr to 32bpp pixels (0 on err), X1: w, X2: h
+    # Allocates pixels in BUF_IMG_POOL[0..3MB] via ST_IMG_POOL_POS!
+    # ==================================================================
+    with p.func("decode_png"):
+        # Stack: [0]=w, [8]=h, [16]=ctype, [24]=bpp, [32]=stride, [40]=dst_px, [48]=page_bg
+        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=64)
+        p.mov(X19, X0)                 # cur
+        p.add(X20, X0, X1)             # end
+        p.cmp_imm(X1, 33); p.blo(".err")
+
+        # Verify 8-byte PNG signature
+        p.mov(X0, X19); p.adr(X1, lbl_png_sig); p.mov_imm(X2, 8); p.bl("memcmp")
+        p.cbnz(X0, ".err")
+        p.add_imm(X19, X19, 8)
+
+        p.ldr(X21, STATE, ST_PTR_IMG_POOL)
+        p.mov_imm(X9, IMG_TMP_IDAT); p.add(X22, X21, X9)  # idat_start
+        p.mov(X23, X22)                                   # idat_cur
+        p.mov_imm(X9, 0x7F000); p.add(X24, X22, X9)       # idat_limit
+
+        p.str(XZR, SP, 0); p.str(XZR, SP, 8)
+
+        # Parse PNG chunks
+        p.label(".chk_loop")
+        p.add_imm(X0, X19, 12); p.cmp(X0, X20); p.bhi(".chunks_done")
+        # chunk_len = u32be
+        p.ldr(W25, X19, 0); p.rev(W25, W25)
+        # chunk_type = u32 (little-endian ASCII tag!)
+        p.ldr(W26, X19, 4)
+        p.add_imm(X19, X19, 8)
+        p.add(X0, X19, X25); p.add_imm(X0, X0, 4); p.cmp(X0, X20); p.bhi(".err")
+
+        # 'IHDR' = 0x52444849
+        p.mov_imm(W1, 0x52444849); p.cmp(W26, W1); p.bne(".try_plte")
+        p.cmp_imm(X25, 13); p.blo(".err")
+        p.ldr(W0, X19, 0); p.rev(W0, W0); p.str(X0, SP, 0)  # w
+        p.ldr(W1, X19, 4); p.rev(W1, W1); p.str(X1, SP, 8)  # h
+        p.ldrb(W2, X19, 8)             # bit_depth (must be 8)
+        p.cmp_imm(W2, 8); p.bne(".err")
+        p.ldrb(W3, X19, 9); p.str(X3, SP, 16)               # color_type
+        p.ldrb(W4, X19, 12)            # interlace (must be 0)
+        p.cbnz(W4, ".err")
+        p.b(".chk_next")
+
+        # 'PLTE' = 0x45544C50
+        p.label(".try_plte")
+        p.mov_imm(W1, 0x45544C50); p.cmp(W26, W1); p.bne(".try_idat")
+        p.mov_imm(X2, 768); p.cmp(X25, X2); p.csel(X2, X25, X2, "lo")
+        p.mov_imm(X9, IMG_TMP_WORK + PNG_PLTE_BUF); p.add(X0, X21, X9)
+        p.mov(X1, X19); p.bl("memcpy")
+        p.b(".chk_next")
+
+        # 'IDAT' = 0x54414449
+        p.label(".try_idat")
+        p.mov_imm(W1, 0x54414449); p.cmp(W26, W1); p.bne(".try_iend")
+        p.add(X0, X23, X25); p.cmp(X0, X24); p.bhi(".err")
+        p.mov(X0, X23); p.mov(X1, X19); p.mov(X2, X25); p.bl("memcpy")
+        p.add(X23, X23, X25)
+        p.b(".chk_next")
+
+        # 'IEND' = 0x444E4549
+        p.label(".try_iend")
+        p.mov_imm(W1, 0x444E4549); p.cmp(W26, W1); p.beq(".chunks_done")
+
+        p.label(".chk_next")
+        p.add(X19, X19, X25)
+        p.add_imm(X19, X19, 4)         # skip CRC32
+        p.b(".chk_loop")
+
+        p.label(".chunks_done")
+        p.ldr(X19, SP, 0)              # w
+        p.ldr(X20, SP, 8)              # h
+        p.cbz(X19, ".err"); p.cbz(X20, ".err")
+        p.cmp_imm(X19, 1024); p.bhi(".err")
+        p.cmp_imm(X20, 1024); p.bhi(".err")
+
+        # Determine bytes-per-pixel from color_type
+        p.ldr(X0, SP, 16)
+        p.mov_imm(X1, 1)               # 0=Gray, 3=Palette
+        p.cmp_imm(X0, 0); p.beq(".got_bpp")
+        p.cmp_imm(X0, 3); p.beq(".got_bpp")
+        p.mov_imm(X1, 2); p.cmp_imm(X0, 4); p.beq(".got_bpp")  # GrayA
+        p.mov_imm(X1, 3); p.cmp_imm(X0, 2); p.beq(".got_bpp")  # RGB
+        p.mov_imm(X1, 4); p.cmp_imm(X0, 6); p.beq(".got_bpp")  # RGBA
+        p.b(".err")
+
+        p.label(".got_bpp")
+        p.str(X1, SP, 24)              # bpp
+        p.mul(X2, X19, X1); p.str(X2, SP, 32)  # stride = w * bpp
+
+        # Validate zlib header (2 bytes) and inflate IDAT into IMG_TMP_RAW!
+        p.sub(X24, X23, X22)           # idat_len
+        p.cmp_imm(X24, 6); p.blo(".err")
+        p.ldrb(W0, X22, 0); p.and_imm(W0, W0, 0xF); p.cmp_imm(W0, 8); p.bne(".err")
+        p.add_imm(X0, X22, 2)
+        p.sub_imm(X1, X24, 2)
+        p.mov_imm(X9, IMG_TMP_RAW); p.add(X2, X21, X9)
+        p.mov_imm(X3, 0xEF000)         # 956 KB raw scanline buffer
+        p.bl("deflate_inflate")
+        p.cmp_imm(X0, 0); p.blt(".err")
+
+        # Expected raw size = h * (stride + 1)
+        p.ldr(X25, SP, 32)             # stride
+        p.add_imm(X1, X25, 1)
+        p.mul(X1, X1, X20)
+        p.cmp(X0, X1); p.blo(".err")
+
+        # Reserve w * h * 4 bytes in BUF_IMG_POOL[0..3MB]
+        p.mul(X2, X19, X20); p.lsl_imm(X2, X2, 2)
+        p.ldr(X3, STATE, ST_IMG_POOL_POS)
+        p.add(X4, X3, X2)
+        p.mov_imm(X5, CAP_IMG_PIXELS)
+        p.cmp(X4, X5); p.bhi(".err")
+        p.str(X4, STATE, ST_IMG_POOL_POS)
+        p.add(X26, X21, X3)            # X26 = dst 32bpp pixels
+        p.str(X26, SP, 40)
+
+        # Unfilter scanlines in-place inside IMG_TMP_RAW!
+        p.mov_imm(X9, IMG_TMP_RAW); p.add(X22, X21, X9)  # cur row ptr (starts at filter byte)
+        p.ldr(X24, SP, 24)             # bpp
+        p.mov_imm(X27, 0)              # y = 0..h-1
+
+        p.label(".uf_row")
+        p.cmp(X27, X20); p.bhs(".convert_px")
+        p.ldrb(W0, X22, 0)             # filter type 0..4
+        p.add_imm(X23, X22, 1)         # row data[0..stride-1]
+        p.cbz(W0, ".uf_next")          # filter 0 = None!
+
+        p.mov_imm(X9, 0)               # x byte idx = 0..stride-1
+        p.label(".uf_byte")
+        p.cmp(X9, X25); p.bhs(".uf_next")
+        # a (left) = row[x - bpp] if x >= bpp else 0
+        p.mov_imm(W10, 0)
+        p.cmp(X9, X24); p.blo(".uf_no_a")
+        p.sub(X1, X9, X24); p.ldrb_reg(W10, X23, X1)
+        p.label(".uf_no_a")
+        # b (up) = prev_row[x] if y > 0 else 0 (prev_row = X23 - (stride + 1))
+        p.mov_imm(W11, 0)
+        p.mov_imm(W12, 0)              # c (up-left)
+        p.cbz(X27, ".uf_apply")
+        p.sub(X1, X23, X25); p.sub_imm(X1, X1, 1)  # prev_row
+        p.ldrb_reg(W11, X1, X9)
+        p.cmp(X9, X24); p.blo(".uf_apply")
+        p.sub(X2, X9, X24); p.ldrb_reg(W12, X1, X2)
+
+        p.label(".uf_apply")
+        p.ldrb_reg(W13, X23, X9)       # raw byte
+        p.cmp_imm(W0, 1); p.bne(".uf_f2")
+        p.add(W13, W13, W10); p.b(".uf_st")
+        p.label(".uf_f2")
+        p.cmp_imm(W0, 2); p.bne(".uf_f3")
+        p.add(W13, W13, W11); p.b(".uf_st")
+        p.label(".uf_f3")
+        p.cmp_imm(W0, 3); p.bne(".uf_f4")
+        p.add(W1, W10, W11); p.lsr_imm(W1, W1, 1); p.add(W13, W13, W1); p.b(".uf_st")
+        p.label(".uf_f4")
+        p.str(X0, SP, 48); p.str(X9, SP, 56)
+        p.mov(W0, W10); p.mov(W1, W11); p.mov(W2, W12); p.bl("_paeth")
+        p.add(W13, W13, W0)
+        p.ldr(X0, SP, 48); p.ldr(X9, SP, 56)
+
+        p.label(".uf_st")
+        p.strb_reg(W13, X23, X9)
+        p.add_imm(X9, X9, 1); p.b(".uf_byte")
+
+        p.label(".uf_next")
+        p.add(X22, X23, X25)
+        p.add_imm(X27, X27, 1)
+        p.b(".uf_row")
+
+        # Convert unfiltered scanlines -> 32bpp XRGB at X26!
+        p.label(".convert_px")
+        p.mov_imm(X9, IMG_TMP_RAW); p.add(X22, X21, X9)
+        p.ldr(X23, SP, 16)             # color_type
+        p.ldr(W24, STATE, ST_PAGE_BG)  # bg for alpha blending
+        p.mov_imm(X9, IMG_TMP_WORK + PNG_PLTE_BUF); p.add(X25, X21, X9)  # palette
+        p.mov_imm(X27, 0)              # y
+
+        p.label(".cv_row")
+        p.cmp(X27, X20); p.bhs(".ok")
+        p.add_imm(X22, X22, 1)         # skip filter byte
+        p.mov_imm(X9, 0)               # x = 0..w-1
+        p.label(".cv_px")
+        p.cmp(X9, X19); p.bhs(".cv_rnext")
+
+        # Decode (R=W0, G=W1, B=W2, A=W3) by color_type
+        p.mov_imm(W3, 255)
+        p.cmp_imm(X23, 2); p.bne(".ct_rgba")
+        p.ldrb_post(W0, X22, 1); p.ldrb_post(W1, X22, 1); p.ldrb_post(W2, X22, 1); p.b(".pack")
+        p.label(".ct_rgba")
+        p.cmp_imm(X23, 6); p.bne(".ct_pal")
+        p.ldrb_post(W0, X22, 1); p.ldrb_post(W1, X22, 1); p.ldrb_post(W2, X22, 1); p.ldrb_post(W3, X22, 1); p.b(".blend")
+        p.label(".ct_pal")
+        p.cmp_imm(X23, 3); p.bne(".ct_gray")
+        p.ldrb_post(W4, X22, 1)
+        p.add(X5, X4, X4, "lsl", 1)    # idx * 3
+        p.add(X5, X25, X5)
+        p.ldrb(W0, X5, 0); p.ldrb(W1, X5, 1); p.ldrb(W2, X5, 2); p.b(".pack")
+        p.label(".ct_gray")
+        p.ldrb_post(W0, X22, 1); p.mov(W1, W0); p.mov(W2, W0)
+        p.cmp_imm(X23, 4); p.bne(".pack")
+        p.ldrb_post(W3, X22, 1)
+
+        # Alpha blend (R,G,B,A) over ST_PAGE_BG (W24): out = (c*a + bg*(255-a)) >> 8
+        p.label(".blend")
+        p.cmp_imm(W3, 255); p.beq(".pack")
+        p.mov_imm(W4, 255); p.sub(W4, W4, W3)  # inv_a
+        p.ubfx(W5, W24, 16, 8); p.mul(W0, W0, W3); p.madd(W0, W5, W4, W0); p.lsr_imm(W0, W0, 8)
+        p.ubfx(W5, W24, 8, 8);  p.mul(W1, W1, W3); p.madd(W1, W5, W4, W1); p.lsr_imm(W1, W1, 8)
+        p.and_imm(W5, W24, 0xFF); p.mul(W2, W2, W3); p.madd(W2, W5, W4, W2); p.lsr_imm(W2, W2, 8)
+
+        p.label(".pack")
+        p.lsl_imm(W0, W0, 16)
+        p.orr(W0, W0, W1, "lsl", 8)
+        p.orr(W0, W0, W2)
+        p.str_post(W0, X26, 4)
+        p.add_imm(X9, X9, 1); p.b(".cv_px")
+
+        p.label(".cv_rnext")
+        p.add_imm(X27, X27, 1); p.b(".cv_row")
+
+        p.label(".ok")
+        p.ldr(X0, SP, 40)              # pixels ptr
+        p.mov(X1, X19)                 # w
+        p.mov(X2, X20)                 # h
+        p.b(".done")
+
+        p.label(".err")
+        p.mov_imm(X0, 0); p.mov_imm(X1, 0); p.mov_imm(X2, 0)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=64)
+
+    # ==================================================================
+    # decode_bmp(src=X0, src_len=X1) -> X0: ptr to 32bpp pixels (0 on err), X1: w, X2: h
+    # Supports 24-bit and 32-bit uncompressed Windows BMP (bottom-up and top-down).
+    # ==================================================================
+    with p.func("decode_bmp"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25])
+        p.mov(X19, X0); p.mov(X20, X1)
+        p.cmp_imm(X20, 54); p.blo(".err")
+        p.ldrb(W0, X19, 0); p.cmp_imm(W0, ord("B")); p.bne(".err")
+        p.ldrb(W0, X19, 1); p.cmp_imm(W0, ord("M")); p.bne(".err")
+
+        # Unaligned-safe u32/s32 header reads
+        p.ldr(W21, X19, 10)            # pixel_offset
+        p.ldrsw(X22, X19, 18)          # width
+        p.ldrsw(X23, X19, 22)          # signed height (<0 = top-down)
+        p.mov_imm(X24, 0)              # top_down = 0
+        p.cmp_imm(X23, 0); p.bge(".h_pos")
+        p.neg(X23, X23); p.mov_imm(X24, 1)
+        p.label(".h_pos")
+        p.cmp_imm(X22, 1); p.blt(".err"); p.cmp_imm(X22, 1024); p.bgt(".err")
+        p.cmp_imm(X23, 1); p.blt(".err"); p.cmp_imm(X23, 1024); p.bgt(".err")
+
+        p.ldrh(W25, X19, 28)           # bpp (24 or 32)
+        p.cmp_imm(W25, 24); p.beq(".bpp_ok")
+        p.cmp_imm(W25, 32); p.bne(".err")
+        p.label(".bpp_ok")
+        p.lsr_imm(X25, X25, 3)         # bytes per pixel (3 or 4)
+
+        # Row stride in BMP is padded to 4-byte multiple: ((w * bytes_pp + 3) & ~3)
+        p.mul(X9, X22, X25); p.add_imm(X9, X9, 3); p.and_imm(X9, X9, ~3 & 0xFFFFFFFF)
+        p.mul(X10, X9, X23); p.add(X10, X10, X21)
+        p.cmp(X10, X20); p.bhi(".err")
+
+        # Reserve w * h * 4 bytes in BUF_IMG_POOL
+        p.mul(X2, X22, X23); p.lsl_imm(X2, X2, 2)
+        p.ldr(X3, STATE, ST_IMG_POOL_POS)
+        p.add(X4, X3, X2)
+        p.mov_imm(X5, CAP_IMG_PIXELS); p.cmp(X4, X5); p.bhi(".err")
+        p.str(X4, STATE, ST_IMG_POOL_POS)
+        p.ldr(X6, STATE, ST_PTR_IMG_POOL)
+        p.add(X6, X6, X3)              # X6 = dst pixels base
+
+        p.add(X7, X19, X21)            # X7 = src pixel data
+        p.mov_imm(X10, 0)              # dst y = 0..h-1
+        p.label(".yloop")
+        p.cmp(X10, X23); p.bhs(".ok")
+        # src_y = y if top_down else (h - 1 - y)
+        p.sub(X11, X23, X10); p.sub_imm(X11, X11, 1)
+        p.cmp_imm(X24, 0); p.csel(X11, X10, X11, "ne")
+        p.mul(X12, X11, X9); p.add(X12, X7, X12)      # src row ptr
+        p.mul(X13, X10, X22); p.add(X13, X6, X13, "lsl", 2)  # dst row ptr
+
+        p.mov_imm(X14, 0)              # x
+        p.label(".xloop")
+        p.cmp(X14, X22); p.bhs(".ynext")
+        # BMP stores B, G, R (, A)
+        p.ldrb(W0, X12, 0)             # B
+        p.ldrb(W1, X12, 1)             # G
+        p.ldrb(W2, X12, 2)             # R
+        p.add(X12, X12, X25)
+        p.lsl_imm(W2, W2, 16)
+        p.orr(W2, W2, W1, "lsl", 8)
+        p.orr(W2, W2, W0)
+        p.str_post(W2, X13, 4)
+        p.add_imm(X14, X14, 1); p.b(".xloop")
+
+        p.label(".ynext")
+        p.add_imm(X10, X10, 1); p.b(".yloop")
+
+        p.label(".ok")
+        p.mov(X0, X6); p.mov(X1, X22); p.mov(X2, X23); p.b(".done")
+        p.label(".err")
+        p.mov_imm(X0, 0); p.mov_imm(X1, 0); p.mov_imm(X2, 0)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25])
+
+    # ==================================================================
+    # img_decode_src(src_ptr=X0, src_len=X1) -> X0: ptr to 32bpp pixels (0 if none), X1: w, X2: h
+    # Loads & decodes PNG or BMP from arbitrary-length `data:image/...;base64,...` or `file://`!
+    # ==================================================================
+    with p.func("img_decode_src"):
+        p.prologue([X19, X20, X21, X22, X23])
+        p.mov(X19, X0)                 # src ptr
+        p.mov(X23, X1)                 # src len
+        p.cbz(X23, ".err")
+        p.ldr(X20, STATE, ST_PTR_IMG_POOL)
+        p.mov_imm(X9, IMG_TMP_FILE); p.add(X21, X20, X9)  # X21 = temp file buf (512 KB)
+
+        # 1. Check `data:...;base64,`
+        p.cmp_imm(X23, 16); p.blo(".try_file")
+        p.mov(X0, X19); p.adr(X1, s_data_pfx); p.mov_imm(X2, 5); p.bl("memcasecmp")
+        p.cbnz(X0, ".try_file")
+        # Scan for ";base64," within [X19 .. X19 + min(src_len, 64))
+        p.mov(X22, X19)
+        p.add(X9, X19, X23)
+        p.label(".find_b64")
+        p.add_imm(X10, X22, 8); p.cmp(X10, X9); p.bhi(".err")
+        p.mov(X0, X22); p.adr(X1, s_b64_marker); p.mov_imm(X2, 8)
+        p.sub_imm(SP, SP, 16); p.str(X9, SP, 0)
+        p.bl("memcasecmp")
+        p.ldr(X9, SP, 0); p.add_imm(SP, SP, 16)
+        p.cbz(X0, ".got_b64")
+        p.add_imm(X22, X22, 1); p.b(".find_b64")
+        p.label(".got_b64")
+        p.add_imm(X22, X22, 8)
+        p.sub(X1, X9, X22)             # exact remaining base64 length!
+        p.mov(X0, X22); p.mov(X2, X21); p.mov_imm(X3, 0x7F000)
+        p.bl("base64_decode")
+        p.mov(X22, X0)                 # decoded bytes len
+        p.b(".detect_fmt")
+
+        # 2. Copy file path (up to 250 bytes, NUL-terminated) to IMG_TMP_FILE + 0x7E800
+        p.label(".try_file")
+        p.mov_imm(X9, 0x7E800); p.add(X22, X21, X9)
+        p.mov_imm(X2, 250); p.cmp(X23, X2); p.csel(X2, X23, X2, "lo")
+        p.sub_imm(SP, SP, 16); p.str(X2, SP, 0)
+        p.mov(X0, X22); p.mov(X1, X19); p.bl("memcpy")
+        p.ldr(X2, SP, 0); p.add_imm(SP, SP, 16)
+        p.strb_reg(WZR, X22, X2)
+        p.mov(X19, X22)
+
+        p.mov(X0, X19); p.adr(X1, s_file_pfx); p.mov_imm(X2, 7); p.bl("strncasecmp")
+        p.cbnz(X0, ".chk_rel_file")
+        p.add_imm(X19, X19, 7)
+        p.b(".open_local")
+
+        p.label(".chk_rel_file")
+        p.ldr(X0, STATE, ST_URL_SCHEME)
+        p.cmp_imm(X0, 2); p.bne(".err")  # only local file:// relative paths here
+        p.ldrb(W0, X19, 0)
+        p.cmp_imm(W0, ord("/")); p.beq(".open_local")
+        # Resolve relative to directory of ST_PTR_PATH into IMG_TMP_FILE + 0x7E000
+        p.mov_imm(X9, 0x7E000); p.add(X22, X21, X9)
+        p.ldr(X1, STATE, ST_PTR_PATH)
+        p.mov(X2, X1); p.mov(X3, X1)
+        p.label(".rf_sl")
+        p.ldrb(W4, X3, 0); p.cbz(W4, ".rf_cpy")
+        p.cmp_imm(W4, ord("/")); p.bne(".rf_n")
+        p.mov(X2, X3)
+        p.label(".rf_n")
+        p.add_imm(X3, X3, 1); p.b(".rf_sl")
+        p.label(".rf_cpy")
+        p.sub(X3, X2, X1); p.add_imm(X3, X3, 1)
+        p.mov(X0, X22); p.mov(X2, X3)
+        p.sub_imm(SP, SP, 16); p.str(X3, SP, 0)
+        p.bl("memcpy")
+        p.ldr(X3, SP, 0); p.add_imm(SP, SP, 16)
+        p.add(X0, X22, X3); p.mov(X1, X19); p.bl("strcpy_end")
+        p.mov(X19, X22)
+
+        p.label(".open_local")
+        p.mov_imm(X0, AT_FDCWD); p.mov(X1, X19); p.mov_imm(X2, O_RDONLY); p.mov_imm(X3, 0)
+        p.syscall(SYS_openat)
+        p.cmp_imm(X0, 0); p.blt(".err")
+        p.mov(X19, X0)                 # fd
+        p.mov_imm(X22, 0)              # total read
+        p.label(".rd_loop")
+        p.mov_imm(X2, 0x7D000); p.sub(X2, X2, X22); p.cbz(X2, ".rd_done")
+        p.mov(X0, X19); p.add(X1, X21, X22); p.syscall(SYS_read)
+        p.cmp_imm(X0, 0); p.ble(".rd_done")
+        p.add(X22, X22, X0); p.b(".rd_loop")
+        p.label(".rd_done")
+        p.mov(X0, X19); p.syscall(SYS_close)
+
+        # Auto-detect PNG vs BMP magic bytes
+        p.label(".detect_fmt")
+        p.cmp_imm(X22, 16); p.blo(".err")
+        p.ldrb(W0, X21, 0)
+        p.cmp_imm(W0, 0x89); p.bne(".try_bmp")
+        p.mov(X0, X21); p.mov(X1, X22); p.bl("decode_png")
+        p.b(".done")
+        p.label(".try_bmp")
+        p.cmp_imm(W0, ord("B")); p.bne(".err")
+        p.mov(X0, X21); p.mov(X1, X22); p.bl("decode_bmp")
+        p.b(".done")
+
+        p.label(".err")
+        p.mov_imm(X0, 0); p.mov_imm(X1, 0); p.mov_imm(X2, 0)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23])

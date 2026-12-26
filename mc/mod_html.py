@@ -14,12 +14,13 @@ from .arch64 import (
 )
 from .program import Program
 from .state import (
-    ST_WIN_W, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
+    ST_WIN_W, ST_WIN_H, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
     ST_DOC_HEIGHT, ST_SCROLL_Y, ST_DRAW_CNT, ST_TEXT_POOL_POS,
-    ST_LINK_CNT, ST_CSS_RULE_CNT, ST_TITLE_LEN, ST_PAGE_BG,
-    ST_PTR_TITLE, ST_PTR_SCRATCH, ST_PTR_CSS_RULES, ST_PTR_LINKS,
+    ST_LINK_CNT, ST_CSS_RULE_CNT, ST_TITLE_LEN, ST_PAGE_BG, ST_IMG_POOL_POS,
+    ST_PTR_URL, ST_PTR_TITLE, ST_PTR_SCRATCH, ST_PTR_CSS_RULES, ST_PTR_LINKS,
     ST_PTR_DRAW_CMDS, ST_PTR_TEXT_POOL,
     CAP_DRAW_CMDS, CAP_TEXT_POOL, CAP_LINKS, CAP_CSS_RULES,
+    CHROME_TOP_H, CHROME_BOT_H,
 )
 
 # Display command types (64 bytes per command in BUF_DRAW_CMDS)
@@ -112,6 +113,10 @@ LAY_ACTIVE_HREF = 0x2800   # 256 B
 LAY_TEMP_PROPS  = 0x2900   # 128 B
 LAY_WORD_BUF    = 0x2A00   # 1024 B decoded word/text chunk
 LAY_VARS        = 0x3200   # 256 B engine state
+LAY_ANCHORS     = 0x4000   # 512 * 32 B = 16 KB HTML id="..." anchor table (0x4000..0x7FFF)
+CAP_ANCHORS     = 512
+ANC_SIZE        = 32       # +0: char id[24], +24: s64 y
+ANC_OFF_Y       = 24
 
 # Offsets inside LAY_VARS (accessed via X26 = BUF_SCRATCH + LAY_VARS)
 LV_CUR_X        = 0x00  # s64
@@ -131,6 +136,10 @@ LV_LINE_LINK    = 0x68  # s64
 LV_IS_LIGHT_PG  = 0x70  # u64 (1 if page bg is light, so default text becomes dark!)
 LV_VIEW_W       = 0x78  # u64 viewport width for layout
 LV_STYLE_START  = 0x80  # ptr to start of <style> contents
+LV_IN_SCRIPT    = 0x88  # u64 (1 when capturing inline <script> for JS VM!)
+LV_ANCHOR_CNT   = 0x90  # u64 count of recorded id="..." anchors
+LV_SRC_PTR      = 0x98  # raw ptr to current tag's src="..." value (zero truncation!)
+LV_SRC_LEN      = 0xA0  # raw len of current tag's src="..." value
 
 # Style stack frame (96 bytes each at LAY_STACK_BASE + depth*96)
 SF_SIZE         = 96
@@ -161,7 +170,7 @@ DEFAULT_LITE_FG = 0x001E293B
 DEFAULT_LITE_LK = 0x001D4ED8
 
 
-def emit_html_css(p: Program) -> None:
+def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> None:
     """Emit CSS parser, HTML5 tokenizer, entity decoder, and box/word-wrap layout engine."""
 
     # Named CSS colors table: array of (name_str, rgb) emitted via simple comparisons
@@ -1793,6 +1802,8 @@ def emit_html_css(p: Program) -> None:
         for off in (LAY_ID_BUF, LAY_CLASS_BUF, LAY_STYLE_BUF, LAY_HREF_BUF, LAY_BGATTR_BUF, LAY_ALT_BUF, LAY_SRC_BUF):
             p.mov_imm(X9, off)
             p.strb_reg(WZR, X23, X9)
+        p.str(XZR, X24, LV_SRC_PTR)
+        p.str(XZR, X24, LV_SRC_LEN)
 
         # ---- Parse attributes inside tag [X20..X21) ----
         p.label(".attr_loop")
@@ -1882,6 +1893,10 @@ def emit_html_css(p: Program) -> None:
             p.cbnz(X0, nxt)
             p.ldr(X1, SP, 0)           # val ptr
             p.ldr(X2, SP, 8)           # val len
+            if dst_off == LAY_SRC_BUF:
+                # Save full untruncated raw src ptr & len for arbitrarily large data:image/... URIs!
+                p.str(X1, X24, LV_SRC_PTR)
+                p.str(X2, X24, LV_SRC_LEN)
             p.mov_imm(X3, max_len)
             p.cmp(X2, X3); p.csel(X2, X3, X2, "hi")
             p.str(X2, SP, 16)
@@ -1903,9 +1918,11 @@ def emit_html_css(p: Program) -> None:
             p.mov(X0, X19); p.adr(X1, tlbl); p.bl("strcmp")
             p.cbz(X0, jump_to)
 
-        # ---- Special tags: <title>, <style>, <br>, <hr>, <img>, void tags ----
+        # ---- Special tags: <title>, <style>, <script>, <br>, <hr>, <img>, void tags ----
         is_tag(t_title, ".tag_title")
         is_tag(t_style, ".tag_style")
+        if has_js:
+            is_tag(t_script, ".tag_script")
         is_tag(t_br,    ".tag_br")
         is_tag(t_hr,    ".tag_hr")
         is_tag(t_img,   ".tag_img")
@@ -1926,6 +1943,18 @@ def emit_html_css(p: Program) -> None:
         p.mov_imm(X0, 1)
         p.str(X0, X24, LV_IN_STYLE)
         p.b(".done")
+
+        if has_js:
+            p.label(".tag_script")
+            # Only execute inline <script> (no src= attribute and not inside hidden subtree)
+            p.ldr(X0, X24, LV_HIDDEN_DEPTH)
+            p.cmp_imm(X0, 0); p.bge(".push_element")
+            p.mov_imm(X9, LAY_SRC_BUF); p.add(X0, X23, X9)
+            p.ldrb(W1, X0, 0)
+            p.cbnz(W1, ".push_element")
+            p.mov_imm(X0, 1)
+            p.str(X0, X24, LV_IN_SCRIPT)
+            p.b(".done")
 
         p.label(".tag_br")
         p.ldr(X0, X24, LV_HIDDEN_DEPTH)
@@ -1955,6 +1984,37 @@ def emit_html_css(p: Program) -> None:
         p.label(".tag_img")
         p.ldr(X0, X24, LV_HIDDEN_DEPTH)
         p.cmp_imm(X0, 0); p.bge(".done")
+        if has_img:
+            # Try decoding real PNG/BMP inline image from full untruncated src="..."!
+            p.ldr(X0, X24, LV_SRC_PTR)
+            p.ldr(X1, X24, LV_SRC_LEN)
+            p.cbz(X1, ".img_alt_fallback")
+            p.bl("img_decode_src")     # X0=px_ptr, X1=w, X2=h
+            p.cbz(X0, ".img_alt_fallback")
+            p.mov(X25, X0); p.mov(X26, X1); p.mov(X27, X2)
+            p.mov_imm(X0, 6); p.bl("_lay_newline")
+            p.bl("_lay_top_frame")
+            p.mov(X9, X0)
+            p.mov_imm(W0, CMD_IMAGE)
+            p.ldrsw(X1, X9, SF_LEFT_X)
+            p.ldr(X2, X24, LV_CUR_Y)
+            p.mov(W3, W26)
+            p.mov(W4, W27)
+            p.mov_imm(W5, 0)
+            p.mov_imm(W6, COLOR_NONE)
+            p.bl("emit_draw_cmd")
+            p.cmp_imm(X0, 0); p.blt(".done")
+            p.ldr(X1, STATE, ST_PTR_DRAW_CMDS)
+            p.add(X1, X1, X0, "lsl", 6)
+            p.str(X25, X1, CMD_OFF_PTR)
+            p.str(W26, X1, CMD_OFF_LEN)
+            p.str(W27, X1, CMD_OFF_EXTRA)
+            p.ldr(X2, X24, LV_CUR_Y)
+            p.add(X2, X2, X27)
+            p.add_imm(X2, X2, 10)
+            p.str(X2, X24, LV_CUR_Y)
+            p.b(".done")
+        p.label(".img_alt_fallback")
         # If alt text exists, render subtle [IMG: alt] badge
         p.mov_imm(X9, LAY_ALT_BUF)
         p.add(X25, X23, X9)
@@ -2031,6 +2091,21 @@ def emit_html_css(p: Program) -> None:
         # If already inside hidden subtree, stop here!
         p.ldr(X0, X24, LV_HIDDEN_DEPTH)
         p.cmp_imm(X0, 0); p.bge(".done")
+
+        # Record HTML id="..." anchor in LAY_ANCHORS for #fragment navigation!
+        p.mov_imm(X9, LAY_ID_BUF); p.add(X0, X23, X9)
+        p.ldrb(W1, X0, 0)
+        p.cbz(W1, ".after_anchor")
+        p.ldr(X2, X24, LV_ANCHOR_CNT)
+        p.cmp_imm(X2, CAP_ANCHORS); p.bhs(".after_anchor")
+        p.add_imm(X3, X2, 1); p.str(X3, X24, LV_ANCHOR_CNT)
+        p.mov_imm(X9, LAY_ANCHORS); p.add(X3, X23, X9)
+        p.add(X3, X3, X2, "lsl", 5)    # anchor entry ptr (32B)
+        p.ldr(X4, X24, LV_CUR_Y); p.str(X4, X3, ANC_OFF_Y)
+        p.mov(X1, X0); p.mov(X0, X3); p.mov_imm(X2, 23)
+        p.str(X3, SP, 0); p.bl("memcpy"); p.ldr(X3, SP, 0)
+        p.strb(WZR, X3, 23)
+        p.label(".after_anchor")
 
         # ---- Match CSS rules + inline style="" into LAY_TEMP_PROPS ----
         p.mov_imm(X9, LAY_TEMP_PROPS)
@@ -2238,7 +2313,15 @@ def emit_html_css(p: Program) -> None:
         p.b(".apply_css")
 
         p.label(".ua_td")
-        # Inline table cell: ensure space separator between cells
+        # If <td bgcolor="..."> / CSS bg is set (e.g. colored header/table cell), render as padded block!
+        p.ldr(W0, X26, RULE_OFF_MASK)
+        p.tst_imm(W0, CSS_M_BG); p.beq(".td_inl")
+        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
+        p.mov_imm(X0, 4); p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
+        p.mov_imm(X0, 10); p.str(X0, SP, 32)
+        p.mov_imm(X0, 6); p.str(X0, SP, 40)
+        p.b(".apply_css")
+        p.label(".td_inl")
         p.mov_imm(X0, 1); p.str(X0, X24, LV_NEED_SPACE)
         p.b(".apply_css")
 
@@ -2256,10 +2339,13 @@ def emit_html_css(p: Program) -> None:
         p.bl("strcpy_end")
         p.mov_imm(W0, 1); p.str(W0, X27, SF_LINK_ACTIVE)
         p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_LINK | FLG_UNDERLINE); p.str(W0, X27, SF_FLAGS)
-        p.ldr(X0, X24, LV_IS_LIGHT_PG)
-        p.mov_imm(W1, DEFAULT_DARK_LK); p.mov_imm(W2, DEFAULT_LITE_LK)
-        p.cmp_imm(X0, 0); p.csel(W1, W2, W1, "ne")
-        p.str(W1, X27, SF_COLOR)
+        # Contrast-aware link color based on inherited text brightness (dark text -> deep blue; light text -> cyan!)
+        p.ldr(W0, X27, SF_COLOR)
+        p.ubfx(W1, W0, 16, 8); p.ubfx(W2, W0, 8, 8); p.and_imm(W3, W0, 0xFF)
+        p.add(W1, W1, W2); p.add(W1, W1, W3)
+        p.mov_imm(W2, DEFAULT_DARK_LK); p.mov_imm(W3, DEFAULT_LITE_LK)
+        p.cmp_imm(W1, 380); p.csel(W2, W3, W2, "lo")
+        p.str(W2, X27, SF_COLOR)
         p.b(".apply_css")
 
         p.label(".ua_b")
@@ -2611,71 +2697,49 @@ def emit_html_css(p: Program) -> None:
         p.epilogue([X19, X20, X21, X22, X23, X24])
 
     # ==================================================================
-    # html_parse_and_layout()
-    # Master Stage 3 entry point: parses BUF_HTTP_BODY (HTML5 + CSS) into
-    # BUF_DRAW_CMDS, BUF_LINKS, BUF_TITLE, ST_DOC_HEIGHT, ST_PAGE_BG!
+    # find_anchor_y(id_str=X0) -> X0: doc_y (>=0) or -1 if not found
     # ==================================================================
-    with p.func("html_parse_and_layout"):
-        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26])
+    with p.func("find_anchor_y"):
+        p.prologue([X19, X20, X21, X22])
+        p.mov(X19, X0)
+        p.ldr(X20, STATE, ST_PTR_SCRATCH)
+        p.mov_imm(X9, LAY_VARS); p.add(X9, X20, X9)
+        p.ldr(X21, X9, LV_ANCHOR_CNT)
+        p.mov_imm(X9, LAY_ANCHORS); p.add(X20, X20, X9)
+        p.mov_imm(X22, 0)
+        p.label(".loop")
+        p.cmp(X22, X21); p.bhs(".not_found")
+        p.add(X0, X20, X22, "lsl", 5)
+        p.mov(X1, X19)
+        p.bl("strcmp")
+        p.cbnz(X0, ".next")
+        p.add(X0, X20, X22, "lsl", 5)
+        p.ldr(X0, X0, ANC_OFF_Y)
+        p.b(".done")
+        p.label(".next")
+        p.add_imm(X22, X22, 1); p.b(".loop")
+        p.label(".not_found")
+        p.mov_imm(X0, -1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22])
 
-        # Reset layout outputs
-        p.str(XZR, STATE, ST_DRAW_CNT)
-        p.str(XZR, STATE, ST_TEXT_POOL_POS)
-        p.str(XZR, STATE, ST_LINK_CNT)
-        p.str(XZR, STATE, ST_CSS_RULE_CNT)
-        p.str(XZR, STATE, ST_TITLE_LEN)
-        p.str(XZR, STATE, ST_SCROLL_Y)
-        p.ldr(X0, STATE, ST_PTR_TITLE)
-        p.strb(WZR, X0, 0)
-        p.mov_imm(X0, DEFAULT_DARK_BG)
-        p.str(X0, STATE, ST_PAGE_BG)
-
-        # Initialize LAY_VARS
+    # ==================================================================
+    # _html_tokenize_range(cur=X0, end=X1)
+    # Streaming HTML5 tokenizer; callable recursively for JS document.write() output!
+    # ==================================================================
+    with p.func("_html_tokenize_range"):
+        p.prologue([X19, X20, X21, X22, X25, X26])
+        p.mov(X19, X0)                 # cur
+        p.mov(X20, X1)                 # end
         p.ldr(X21, STATE, ST_PTR_SCRATCH)
-        p.mov_imm(X9, LAY_VARS)
-        p.add(X22, X21, X9)            # X22 = LV
-        p.mov(X0, X22); p.mov_imm(X1, 0); p.mov_imm(X2, 256); p.bl("memset")
+        p.mov_imm(X9, LAY_VARS); p.add(X22, X21, X9)
 
-        p.mov_imm(X0, 28); p.str(X0, X22, LV_CUR_X)
-        p.mov_imm(X0, 20); p.str(X0, X22, LV_CUR_Y)
-        p.mov_imm(X0, -1); p.str(X0, X22, LV_HIDDEN_DEPTH)
-        p.str(X0, X22, LV_LINE_CMD_IDX)
-        p.mov_imm(X0, 1);  p.str(X0, X22, LV_AT_LINE_START)
-
-        p.ldr(X23, STATE, ST_WIN_W)    # viewport width
-        p.str(X23, X22, LV_VIEW_W)
-
-        # Initialize root style frame (depth 0)
-        p.mov_imm(X9, LAY_STACK_BASE)
-        p.add(X24, X21, X9)
-        p.mov(X0, X24); p.mov_imm(X1, 0); p.mov_imm(X2, SF_SIZE); p.bl("memset")
-        p.mov_imm(W0, DEFAULT_DARK_FG); p.str(W0, X24, SF_COLOR)
-        p.mov_imm(W0, COLOR_NONE);      p.str(W0, X24, SF_BG)
-        p.mov_imm(W0, 8);               p.str(W0, X24, SF_CHARW)
-        p.mov_imm(W0, 1);               p.str(W0, X24, SF_DISP)
-        p.mov_imm(W0, 28);              p.str(W0, X24, SF_LEFT_X)
-        p.sub_imm(W1, W23, 36);         p.str(W1, X24, SF_RIGHT_X)
-        p.mov_imm(W0, -1); p.str(W0, X24, SF_BG_CMD); p.str(W0, X24, SF_BD_CMD)
-
-        # Input bounds: X19 = cur, X20 = end
-        p.ldr(X19, STATE, ST_HTTP_BODY_PTR)
-        p.ldr(X0, STATE, ST_HTTP_BODY_LEN)
-        p.add(X20, X19, X0)
-
-        # If Content-Type == text/plain, render verbatim as preformatted text!
-        p.ldr(X0, STATE, ST_CONTENT_TYPE)
-        p.cmp_imm(X0, 1); p.bne(".tok_loop")
-        p.mov_imm(W0, FLG_PRE); p.str(W0, X24, SF_FLAGS)
-        p.mov(X0, X19); p.mov(X1, X20); p.bl("_lay_process_text")
-        p.b(".finalize")
-
-        # ---- Main HTML5 Streaming Tokenizer Loop ----
         p.label(".tok_loop")
-        p.cmp(X19, X20); p.bhs(".finalize")
+        p.cmp(X19, X20); p.bhs(".done")
 
         # If inside <style>, scan directly until `</style` and parse CSS!
         p.ldr(X0, X22, LV_IN_STYLE)
-        p.cbz(X0, ".not_style")
+        p.cbz(X0, ".chk_script")
         p.mov(X25, X19)                # css start
         p.label(".style_scan")
         p.add_imm(X1, X19, 7)
@@ -2695,12 +2759,45 @@ def emit_html_css(p: Program) -> None:
         p.mov(X0, X25); p.sub(X1, X19, X25)
         p.bl("css_parse_stylesheet")
         p.str(XZR, X22, LV_IN_STYLE)
-        # Skip past `</style...>`
         p.label(".skip_cs")
-        p.cmp(X19, X20); p.bhs(".finalize")
+        p.cmp(X19, X20); p.bhs(".done")
         p.ldrb_post(W0, X19, 1)
         p.cmp_imm(W0, ord(">")); p.bne(".skip_cs")
         p.b(".tok_loop")
+
+        p.label(".chk_script")
+        if has_js:
+            # If inside inline <script>, scan until </script, execute via js_eval_script,
+            # and recursively tokenize any HTML produced by document.write()!
+            p.ldr(X0, X22, LV_IN_SCRIPT)
+            p.cbz(X0, ".not_style")
+            p.mov(X25, X19)            # script start
+            p.label(".scr_scan")
+            p.add_imm(X1, X19, 8)
+            p.cmp(X1, X20); p.bhi(".scr_eof")
+            p.ldrb(W0, X19, 0)
+            p.cmp_imm(W0, ord("<")); p.bne(".scr_adv")
+            p.ldrb(W1, X19, 1)
+            p.cmp_imm(W1, ord("/")); p.bne(".scr_adv")
+            p.add_imm(X0, X19, 2); p.adr(X1, t_script); p.mov_imm(X2, 6)
+            p.bl("memcasecmp")
+            p.cbz(X0, ".scr_found")
+            p.label(".scr_adv")
+            p.add_imm(X19, X19, 1); p.b(".scr_scan")
+            p.label(".scr_eof")
+            p.mov(X19, X20)
+            p.label(".scr_found")
+            p.str(XZR, X22, LV_IN_SCRIPT)
+            p.mov(X0, X25); p.sub(X1, X19, X25)
+            p.bl("js_eval_script")     # X0=out_ptr, X1=out_len
+            p.cbz(X1, ".skip_cscr")
+            p.add(X1, X0, X1)
+            p.bl("_html_tokenize_range")
+            p.label(".skip_cscr")
+            p.cmp(X19, X20); p.bhs(".done")
+            p.ldrb_post(W0, X19, 1)
+            p.cmp_imm(W0, ord(">")); p.bne(".skip_cscr")
+            p.b(".tok_loop")
 
         # Scan text up to next '<'
         p.label(".not_style")
@@ -2716,9 +2813,9 @@ def emit_html_css(p: Program) -> None:
         p.mov(X0, X25); p.mov(X1, X19); p.bl("_lay_process_text")
 
         p.label(".parse_tag")
-        p.cmp(X19, X20); p.bhs(".finalize")
+        p.cmp(X19, X20); p.bhs(".done")
         p.add_imm(X19, X19, 1)         # skip '<'
-        p.cmp(X19, X20); p.bhs(".finalize")
+        p.cmp(X19, X20); p.bhs(".done")
         p.ldrb(W0, X19, 0)
 
         # Comment `<!-- ... -->` or DOCTYPE `<!...>` or `<?...>`
@@ -2727,14 +2824,13 @@ def emit_html_css(p: Program) -> None:
         p.b(".normal_tag")
 
         p.label(".bang_tag")
-        # Check `<!--`
         p.add_imm(X1, X19, 3); p.cmp(X1, X20); p.bhs(".skip_gt")
         p.ldrb(W1, X19, 1); p.ldrb(W2, X19, 2)
         p.cmp_imm(W1, ord("-")); p.bne(".skip_gt")
         p.cmp_imm(W2, ord("-")); p.bne(".skip_gt")
         p.add_imm(X19, X19, 3)
         p.label(".cmt_end")
-        p.add_imm(X1, X19, 2); p.cmp(X1, X20); p.bhs(".finalize")
+        p.add_imm(X1, X19, 2); p.cmp(X1, X20); p.bhs(".done")
         p.ldrb(W0, X19, 0); p.ldrb(W1, X19, 1); p.ldrb(W2, X19, 2)
         p.add_imm(X19, X19, 1)
         p.cmp_imm(W0, ord("-")); p.bne(".cmt_end")
@@ -2744,25 +2840,22 @@ def emit_html_css(p: Program) -> None:
         p.b(".tok_loop")
 
         p.label(".skip_gt")
-        p.cmp(X19, X20); p.bhs(".finalize")
+        p.cmp(X19, X20); p.bhs(".done")
         p.ldrb_post(W0, X19, 1)
         p.cmp_imm(W0, ord(">")); p.bne(".skip_gt")
         p.b(".tok_loop")
 
-        # Closing or opening tag!
         p.label(".normal_tag")
-        p.mov_imm(X26, 0)              # is_closing = 0
+        p.mov_imm(X26, 0)
         p.cmp_imm(W0, ord("/")); p.bne(".read_tname")
         p.mov_imm(X26, 1)
         p.add_imm(X19, X19, 1)
 
-        # Read lowercase tag name into LAY_TAG_BUF (at X21 + 0)
         p.label(".read_tname")
         p.mov_imm(X9, 0)
         p.label(".tn_loop")
         p.cmp(X19, X20); p.bhs(".tn_done")
         p.ldrb(W0, X19, 0)
-        # Valid tag name char: A-Z, a-z, 0-9, '-'
         p.sub_imm(W1, W0, ord("A")); p.cmp_imm(W1, 25); p.bhi(".tn_lo")
         p.add_imm(W0, W0, 32); p.b(".tn_ok")
         p.label(".tn_lo")
@@ -2779,9 +2872,8 @@ def emit_html_css(p: Program) -> None:
         p.label(".tn_done")
         p.strb_reg(WZR, X21, X9)
 
-        # Find closing '>' respecting quoted attribute values!
-        p.mov(X25, X19)                # attr_start
-        p.mov_imm(W10, 0)              # quote state
+        p.mov(X25, X19)
+        p.mov_imm(W10, 0)
         p.label(".gt_scan")
         p.cmp(X19, X20); p.bhs(".gt_found")
         p.ldrb(W0, X19, 0)
@@ -2798,37 +2890,116 @@ def emit_html_css(p: Program) -> None:
         p.add_imm(X19, X19, 1); p.b(".gt_scan")
 
         p.label(".gt_found")
-        p.mov(X11, X19)                # attr_end (points at '>')
+        p.mov(X11, X19)
         p.cmp(X19, X20); p.bhs(".dispatch_tag")
-        p.add_imm(X19, X19, 1)         # advance past '>'
+        p.add_imm(X19, X19, 1)
 
         p.label(".dispatch_tag")
-        p.cbz(X9, ".tok_loop")         # empty tag name
+        p.cbz(X9, ".tok_loop")
         p.cbz(X26, ".do_open")
         p.mov(X0, X21)
         p.bl("_lay_handle_close_tag")
         p.b(".tok_loop")
 
         p.label(".do_open")
-        # Check self-closing '/>'
         p.mov_imm(X3, 0)
         p.cmp(X11, X25); p.bls(".call_open")
         p.ldrb(W0, X11, -1)
         p.cmp_imm(W0, ord("/"))
         p.cset(X3, "eq")
         p.label(".call_open")
-        p.mov(X0, X21)                 # tag name
-        p.mov(X1, X25)                 # attr_start
-        p.mov(X2, X11)                 # attr_end
+        p.mov(X0, X21); p.mov(X1, X25); p.mov(X2, X11)
         p.bl("_lay_handle_open_tag")
         p.b(".tok_loop")
 
-        # ---- Finalize document height ----
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X25, X26])
+
+    # ==================================================================
+    # html_parse_and_layout()
+    # Master layout entry point: resets state, tokenizes HTML+CSS+JS+IMG, resolves #anchor!
+    # ==================================================================
+    with p.func("html_parse_and_layout"):
+        p.prologue([X19, X20, X21, X22, X23, X24])
+
+        # Reset layout outputs
+        p.str(XZR, STATE, ST_DRAW_CNT)
+        p.str(XZR, STATE, ST_TEXT_POOL_POS)
+        p.str(XZR, STATE, ST_LINK_CNT)
+        p.str(XZR, STATE, ST_CSS_RULE_CNT)
+        p.str(XZR, STATE, ST_TITLE_LEN)
+        p.str(XZR, STATE, ST_SCROLL_Y)
+        p.str(XZR, STATE, ST_IMG_POOL_POS)
+        p.ldr(X0, STATE, ST_PTR_TITLE)
+        p.strb(WZR, X0, 0)
+        p.mov_imm(X0, DEFAULT_DARK_BG)
+        p.str(X0, STATE, ST_PAGE_BG)
+
+        # Initialize LAY_VARS
+        p.ldr(X21, STATE, ST_PTR_SCRATCH)
+        p.mov_imm(X9, LAY_VARS)
+        p.add(X22, X21, X9)            # X22 = LV
+        p.mov(X0, X22); p.mov_imm(X1, 0); p.mov_imm(X2, 256); p.bl("memset")
+
+        p.mov_imm(X0, 28); p.str(X0, X22, LV_CUR_X)
+        p.mov_imm(X0, 20); p.str(X0, X22, LV_CUR_Y)
+        p.mov_imm(X0, -1); p.str(X0, X22, LV_HIDDEN_DEPTH)
+        p.str(X0, X22, LV_LINE_CMD_IDX)
+        p.mov_imm(X0, 1);  p.str(X0, X22, LV_AT_LINE_START)
+
+        p.ldr(X23, STATE, ST_WIN_W)
+        p.str(X23, X22, LV_VIEW_W)
+
+        # Initialize root style frame (depth 0)
+        p.mov_imm(X9, LAY_STACK_BASE)
+        p.add(X24, X21, X9)
+        p.mov(X0, X24); p.mov_imm(X1, 0); p.mov_imm(X2, SF_SIZE); p.bl("memset")
+        p.mov_imm(W0, DEFAULT_DARK_FG); p.str(W0, X24, SF_COLOR)
+        p.mov_imm(W0, COLOR_NONE);      p.str(W0, X24, SF_BG)
+        p.mov_imm(W0, 8);               p.str(W0, X24, SF_CHARW)
+        p.mov_imm(W0, 1);               p.str(W0, X24, SF_DISP)
+        p.mov_imm(W0, 28);              p.str(W0, X24, SF_LEFT_X)
+        p.sub_imm(W1, W23, 36);         p.str(W1, X24, SF_RIGHT_X)
+        p.mov_imm(W0, -1); p.str(W0, X24, SF_BG_CMD); p.str(W0, X24, SF_BD_CMD)
+
+        p.ldr(X19, STATE, ST_HTTP_BODY_PTR)
+        p.ldr(X0, STATE, ST_HTTP_BODY_LEN)
+        p.add(X20, X19, X0)
+
+        p.ldr(X0, STATE, ST_CONTENT_TYPE)
+        p.cmp_imm(X0, 1); p.bne(".do_html")
+        p.mov_imm(W0, FLG_PRE); p.str(W0, X24, SF_FLAGS)
+        p.mov(X0, X19); p.mov(X1, X20); p.bl("_lay_process_text")
+        p.b(".finalize")
+
+        p.label(".do_html")
+        p.mov(X0, X19); p.mov(X1, X20); p.bl("_html_tokenize_range")
+
         p.label(".finalize")
         p.mov_imm(X0, 24); p.bl("_lay_newline")
         p.ldr(X0, X22, LV_CUR_Y)
         p.str(X0, STATE, ST_DOC_HEIGHT)
-        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26])
+
+        # Auto-scroll to #fragment anchor if present in BUF_URL!
+        p.ldr(X9, STATE, ST_PTR_URL)
+        p.label(".frag_scan")
+        p.ldrb_post(W0, X9, 1)
+        p.cbz(W0, ".done")
+        p.cmp_imm(W0, ord("#")); p.bne(".frag_scan")
+        p.ldrb(W0, X9, 0); p.cbz(W0, ".done")
+        p.mov(X0, X9); p.bl("find_anchor_y")
+        p.cmp_imm(X0, 0); p.blt(".done")
+        # Clamp anchor y to [0 .. max_scroll]
+        p.sub_imm(X0, X0, 12); p.cmp_imm(X0, 0); p.csel(X0, XZR, X0, "lt")
+        p.ldr(X1, STATE, ST_DOC_HEIGHT)
+        p.ldr(X2, STATE, ST_WIN_H)
+        p.sub_imm(X2, X2, CHROME_TOP_H + CHROME_BOT_H)
+        p.sub(X1, X1, X2); p.cmp_imm(X1, 0); p.csel(X1, XZR, X1, "lt")
+        p.cmp(X0, X1); p.csel(X0, X1, X0, "gt")
+        p.str(X0, STATE, ST_SCROLL_Y)
+
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24])
 
     # ==================================================================
     # dump_layout_summary(fd=X0)
