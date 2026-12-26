@@ -24,6 +24,8 @@ from .state import (
     ST_DRAW_CNT, ST_LINK_CNT, ST_TITLE_LEN, ST_PAGE_BG,
     ST_HOVER_LINK, ST_URL_EDITING, ST_URL_EDIT_LEN,
     ST_FIND_MODE, ST_FIND_LEN, ST_FIND_MATCHES, ST_FIND_CUR, FIND_Q_OFF,
+    ST_INP_CNT, ST_INP_FOCUS, FORM_INP_OFF,
+    INP_OFF_X, INP_OFF_Y, INP_OFF_W, INP_OFF_H, INP_OFF_VLEN, INP_OFF_SUBMIT, INP_OFF_VAL,
     ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_TITLE, ST_PTR_STATUS,
     ST_PTR_SCRATCH, ST_PTR_TLS, ST_PTR_DRAW_CMDS, ST_PTR_LINKS, ST_PTR_FB,
     CHROME_TOP_H, CHROME_BOT_H,
@@ -364,7 +366,7 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.mov_imm(X25, 0)              # cmd idx
 
         p.label(".cmd_loop")
-        p.cmp(X25, X24); p.bhs(".draw_scrollbar")
+        p.cmp(X25, X24); p.bhs(".draw_inputs")
         p.add(X26, X23, X25, "lsl", 6) # X26 = cmd ptr
 
         # Compute screen_y = cmd.y - scroll_y + CHROME_TOP_H -> X27
@@ -527,6 +529,58 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.label(".cmd_next")
         p.add_imm(X25, X25, 1)
         p.b(".cmd_loop")
+
+        # 2.5 Live Interactive HTML <input> Form Field Overlay (focused border + typed text + caret!)
+        p.label(".draw_inputs")
+        p.ldr(X24, STATE, ST_INP_CNT)
+        p.cbz(X24, ".draw_scrollbar")
+        p.ldr(X23, STATE, ST_PTR_URL_INPUT); p.add_imm(X23, X23, FORM_INP_OFF)
+        p.mov_imm(X25, 0)
+        p.label(".inp_ol_loop")
+        p.cmp(X25, X24); p.bhs(".draw_scrollbar")
+        p.add(X26, X23, X25, "lsl", 8)
+        p.ldr(W0, X26, INP_OFF_SUBMIT); p.cbnz(W0, ".inp_ol_next")
+        p.ldr(X9, STATE, ST_INP_FOCUS)
+        p.ldr(W10, X26, INP_OFF_VLEN)
+        p.cmp(X25, X9); p.beq(".inp_ol_draw")
+        p.cbz(W10, ".inp_ol_next")
+        p.label(".inp_ol_draw")
+        p.ldrsw(X27, X26, INP_OFF_Y); p.sub(X27, X27, X22); p.add_imm(X27, X27, CHROME_TOP_H)
+        p.cmp(X27, X21); p.bge(".inp_ol_next")
+        p.add_imm(X0, X27, 32); p.cmp_imm(X0, CHROME_TOP_H); p.ble(".inp_ol_next")
+        # Interior fill
+        p.ldrsw(X0, X26, INP_OFF_X); p.mov(X1, X27)
+        p.ldrsw(X2, X26, INP_OFF_W); p.ldrsw(X3, X26, INP_OFF_H)
+        p.mov_imm(W4, 0x000F172A); p.mov_imm(X5, CHROME_TOP_H); p.mov(X6, X21)
+        p.bl("fb_fill_rect_clip")
+        # Border (2px cyan when focused, 1px slate otherwise)
+        p.ldr(X9, STATE, ST_INP_FOCUS)
+        p.mov_imm(W4, 0x0064748B); p.mov_imm(W10, 0x0038BDF8); p.cmp(X25, X9); p.csel(W4, W10, W4, "eq")
+        p.mov_imm(X5, 1); p.mov_imm(X10, 2); p.cmp(X25, X9); p.csel(X5, X10, X5, "eq")
+        p.ldrsw(X0, X26, INP_OFF_X); p.mov(X1, X27)
+        p.ldrsw(X2, X26, INP_OFF_W); p.ldrsw(X3, X26, INP_OFF_H)
+        p.mov_imm(X6, CHROME_TOP_H); p.mov(X7, X21)
+        p.bl("fb_draw_border_clip")
+        # Typed text (up to 32 visible chars)
+        p.ldr(W3, X26, INP_OFF_VLEN)
+        p.cmp_imm(W3, 32); p.mov_imm(W0, 32); p.csel(W3, W0, W3, "hi")
+        p.str(X3, SP, 8)
+        p.cbz(W3, ".inp_ol_caret")
+        p.ldrsw(X0, X26, INP_OFF_X); p.add_imm(X0, X0, 10)
+        p.add_imm(X1, X27, 7)
+        p.add_imm(X2, X26, INP_OFF_VAL)
+        p.mov_imm(W4, 0x00E2E8F0); p.mov_imm(X5, 8); p.mov_imm(W6, 0); p.mov_imm(X7, 1)
+        p.bl("fb_draw_text_clip")
+        p.label(".inp_ol_caret")
+        p.ldr(X9, STATE, ST_INP_FOCUS)
+        p.cmp(X25, X9); p.bne(".inp_ol_next")
+        p.ldr(X3, SP, 8)
+        p.ldrsw(X0, X26, INP_OFF_X); p.add_imm(X0, X0, 10); p.add(X0, X0, X3, "lsl", 3)
+        p.add_imm(X1, X27, 7); p.adr(X2, s_cursor); p.mov_imm(X3, 1)
+        p.mov_imm(W4, COL_ACCENT); p.mov_imm(X5, 8); p.mov_imm(W6, FLG_BOLD); p.mov_imm(X7, 1)
+        p.bl("fb_draw_text_clip")
+        p.label(".inp_ol_next")
+        p.add_imm(X25, X25, 1); p.b(".inp_ol_loop")
 
         # 3. Vertical scrollbar when doc_h > viewport_h
         p.label(".draw_scrollbar")

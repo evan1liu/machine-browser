@@ -59,6 +59,7 @@ TLS_CERT_SUBJ     = 0xDC40  # 64 B parsed X.509 Subject CN
 TLS_CERT_SAN      = 0xDC80  # 64 B parsed X.509 matching (or first) SAN dNSName
 TLS_CERT_VERIFIED = 0xDCC0  # u64 1 if host matched a SAN dNSName or Subject CN (RFC 6125)
 TLS_CERT_SAN_CNT  = 0xDCC8  # u64 total dNSName entries parsed in SAN extension
+TLS_CERT_FP       = 0xDCD0  # 32 B SHA-256 fingerprint of leaf X.509 DER certificate (0xDCD0..0xDCEF)
 TLS_CERT_CAP      = 0x02F8  # u64 bytes captured into TLS_CERT_BUF
 TLS_CERT_BUF      = 0xDD00  # 8 KB captured TLS Certificate handshake body (0xDD00..0xFD00)
 
@@ -159,7 +160,7 @@ def emit_tls(p: Program) -> None:
         p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=80)
         p.mov(X25, X0)                 # X25 = target host C-string
         p.ldr(X19, STATE, ST_PTR_TLS)
-        p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X0, X19, X9); p.mov_imm(X1, 0); p.mov_imm(X2, 208); p.bl("memset")
+        p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X0, X19, X9); p.mov_imm(X1, 0); p.mov_imm(X2, 240); p.bl("memset")
         p.str(XZR, X19, TLS_CERT_LEN)
 
         p.ldr(X20, X19, TLS_CERT_CAP)  # captured Certificate body len
@@ -177,7 +178,13 @@ def emit_tls(p: Program) -> None:
         p.str(X23, X19, TLS_CERT_LEN)
         p.add_imm(X21, X21, 3)         # X21 = start of leaf X.509 DER!
 
-        # Bound scan to min(X21 + leaf_len, X22)
+        # Bound scan to min(X21 + leaf_len, X22) & compute cryptographic SHA-256 fingerprint of leaf DER!
+        p.add(X0, X21, X23)
+        p.cmp(X0, X22); p.bhi(".skip_fp")
+        p.mov(X0, X21); p.mov(X1, X23)
+        p.mov_imm(X9, TLS_CERT_FP); p.add(X2, X19, X9)
+        p.bl("sha256_oneshot")
+        p.label(".skip_fp")
         p.add(X0, X21, X23)
         p.cmp(X0, X22); p.csel(X22, X0, X22, "lo")
 

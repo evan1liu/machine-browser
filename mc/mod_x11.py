@@ -29,6 +29,9 @@ from .state import (
     ST_WIN_W, ST_WIN_H, ST_DOC_HEIGHT, ST_SCROLL_Y, ST_LINK_CNT,
     ST_HOVER_LINK, ST_URL_EDITING, ST_URL_EDIT_LEN, ST_HIST_CNT, ST_HIST_POS,
     ST_FIND_MODE, ST_FIND_LEN, ST_FIND_MATCHES, ST_FIND_CUR, FIND_Q_OFF,
+    ST_INP_CNT, ST_INP_FOCUS, FORM_INP_OFF,
+    INP_OFF_X, INP_OFF_Y, INP_OFF_W, INP_OFF_H, INP_OFF_VLEN, INP_OFF_SUBMIT,
+    INP_OFF_NAME, INP_OFF_ACTION, INP_OFF_VAL,
     ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
     ST_URL_SCHEME, ST_LOAD_MS, ST_DRAW_CNT,
     ST_X11_FD, ST_X11_RID_BASE, ST_X11_RID_MASK, ST_X11_ROOT_WIN,
@@ -70,6 +73,10 @@ def emit_x11(p: Program) -> None:
         "<div class='hero'>"
         "<h1>AArch64 Pure Machine-Code Web Browser</h1>"
         "<p>Standalone static ELF64 built directly from raw 32-bit ARMv8-A instructions — ZERO libc, ZERO OpenSSL, ZERO libpng/zlib, ZERO Xlib/GTK/SDL!</p>"
+        "<form action='https://en.wikipedia.org/w/index.php'>"
+        "<input type='text' name='search' placeholder='Search Wikipedia live (TLS 1.3)...'>"
+        "<input type='submit' value='Search'>"
+        "</form>"
         "</div>"
         "<div class='row'>"
         "<div class='col'><h2>Live HTTPS (TLS 1.3)</h2><ul>"
@@ -148,6 +155,7 @@ def emit_x11(p: Program) -> None:
         p.str(XZR, STATE, ST_URL_EDITING)
         p.str(XZR, STATE, ST_FIND_MODE)
         p.str(XZR, STATE, ST_FIND_LEN)
+        p.mov_imm(X0, -1); p.str(X0, STATE, ST_INP_FOCUS)
 
         # Built-in `about:home` interactive start page (zero network round-trip!)
         p.mov(X0, X21); p.adr(X1, s_home_url); p.bl("strcmp")
@@ -736,13 +744,47 @@ def emit_x11(p: Program) -> None:
         p.bl("x11_present")
         p.b(".ev_loop")
 
-        # Click inside page viewport -> cancel URL edit & follow link!
+        # Click inside page viewport -> cancel URL edit, hit-test <input> forms, else follow link!
         p.label(".btn_page")
         p.ldr(X0, STATE, ST_URL_EDITING)
-        p.cbz(X0, ".btn_link_chk")
+        p.cbz(X0, ".btn_inp_chk")
         p.str(XZR, STATE, ST_URL_EDITING)
         p.bl("render_frame")
         p.bl("x11_present")
+
+        # Hit-test interactive HTML <input> boxes & submit buttons
+        p.label(".btn_inp_chk")
+        p.ldr(X9, STATE, ST_INP_CNT)
+        p.cbz(X9, ".btn_unfocus_inp")
+        p.sub_imm(X10, X22, CHROME_TOP_H); p.ldr(X11, STATE, ST_SCROLL_Y); p.add(X10, X10, X11)  # doc_y
+        p.ldr(X11, STATE, ST_PTR_URL_INPUT); p.add_imm(X11, X11, FORM_INP_OFF)
+        p.mov_imm(X12, 0)
+        p.label(".bi_loop")
+        p.cmp(X12, X9); p.bhs(".btn_unfocus_inp")
+        p.add(X13, X11, X12, "lsl", 8)
+        p.ldrsw(X14, X13, INP_OFF_X); p.cmp(X21, X14); p.blt(".bi_next")
+        p.ldrsw(X15, X13, INP_OFF_W); p.add(X14, X14, X15); p.cmp(X21, X14); p.bge(".bi_next")
+        p.ldrsw(X14, X13, INP_OFF_Y); p.cmp(X10, X14); p.blt(".bi_next")
+        p.ldrsw(X15, X13, INP_OFF_H); p.add(X14, X14, X15); p.cmp(X10, X14); p.bge(".bi_next")
+        # Hit widget X12!
+        p.ldr(W0, X13, INP_OFF_SUBMIT)
+        p.cbnz(W0, ".bi_submit")
+        p.str(X12, STATE, ST_INP_FOCUS)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+        p.label(".bi_submit")
+        p.ldr(X0, STATE, ST_INP_FOCUS)
+        p.cmp_imm(X0, 0); p.bge(".act_submit_form")
+        p.sub_imm(X0, X12, 1); p.cmp_imm(X0, 0); p.csel(X0, XZR, X0, "lt")
+        p.b(".act_submit_form")
+        p.label(".bi_next")
+        p.add_imm(X12, X12, 1); p.b(".bi_loop")
+
+        p.label(".btn_unfocus_inp")
+        p.ldr(X0, STATE, ST_INP_FOCUS)
+        p.cmp_imm(X0, 0); p.blt(".btn_link_chk")
+        p.mov_imm(X0, -1); p.str(X0, STATE, ST_INP_FOCUS)
+        p.bl("render_frame"); p.bl("x11_present")
+
         p.label(".btn_link_chk")
         p.mov(X0, X21); p.mov(X1, X22); p.bl("_x11_hit_test_link")
         p.cmp_imm(X0, 0); p.blt(".ev_loop")
@@ -773,6 +815,9 @@ def emit_x11(p: Program) -> None:
 
         p.ldr(X0, STATE, ST_URL_EDITING)
         p.cbnz(X0, ".key_url_edit")
+
+        p.ldr(X0, STATE, ST_INP_FOCUS)
+        p.cmp_imm(X0, 0); p.bge(".key_inp_edit")
 
         p.ldr(X0, STATE, ST_FIND_MODE)
         p.cmp_imm(X0, 1); p.beq(".key_find_edit")
@@ -915,6 +960,69 @@ def emit_x11(p: Program) -> None:
         p.strb_reg(WZR, X11, X10)
         p.str(X10, STATE, ST_URL_EDIT_LEN)
         p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        # Interactive HTML <input> typing mode! (X0 = focused slot idx)
+        p.label(".key_inp_edit")
+        p.ldr(X22, STATE, ST_PTR_URL_INPUT); p.add_imm(X22, X22, FORM_INP_OFF)
+        p.add(X22, X22, X0, "lsl", 8)  # X22 = focused input slot ptr
+        p.cmp_imm(W20, 9); p.bne(".ki_ret")          # Escape -> unfocus
+        p.mov_imm(X0, -1); p.str(X0, STATE, ST_INP_FOCUS)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        p.label(".ki_ret")
+        p.cmp_imm(W20, 36); p.bne(".ki_bs")          # Return -> submit HTML <form> GET!
+        p.ldr(X0, STATE, ST_INP_FOCUS)
+        p.b(".act_submit_form")
+
+        p.label(".ki_bs")
+        p.cmp_imm(W20, 22); p.bne(".ki_char")
+        p.ldr(W9, X22, INP_OFF_VLEN)
+        p.cbz(W9, ".ev_loop")
+        p.sub_imm(W9, W9, 1); p.str(W9, X22, INP_OFF_VLEN)
+        p.add_imm(X10, X22, INP_OFF_VAL); p.strb_reg(WZR, X10, X9)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        p.label(".ki_char")
+        p.cmp_imm(W20, 128); p.bhs(".ev_loop")
+        p.tst_imm(W21, 1); p.bne(".ki_sh")
+        p.adr(X9, lbl_km_norm); p.b(".ki_lu")
+        p.label(".ki_sh")
+        p.adr(X9, lbl_km_shift)
+        p.label(".ki_lu")
+        p.ldrb_reg(W0, X9, X20); p.cbz(W0, ".ev_loop")
+        p.ldr(W10, X22, INP_OFF_VLEN); p.cmp_imm(W10, 100); p.bhs(".ev_loop")
+        p.add_imm(X11, X22, INP_OFF_VAL); p.strb_reg(W0, X11, X10)
+        p.add_imm(W10, W10, 1); p.strb_reg(WZR, X11, X10)
+        p.str(W10, X22, INP_OFF_VLEN)
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
+
+        # Submit HTML GET form for text input slot X0: resolve(action) + '?' + name + '=' + url_encode(val)
+        p.label(".act_submit_form")
+        p.ldr(X22, STATE, ST_PTR_URL_INPUT); p.add_imm(X22, X22, FORM_INP_OFF)
+        p.add(X22, X22, X0, "lsl", 8)
+        p.ldr(X23, STATE, ST_PTR_SCRATCH); p.add_imm(X23, X23, 0x400)  # target URL buf
+        p.add_imm(X0, X22, INP_OFF_ACTION)
+        p.ldrb(W1, X0, 0); p.cbnz(W1, ".sf_res")
+        p.mov(X0, X23); p.ldr(X1, STATE, ST_PTR_URL); p.bl("strcpy_end"); p.mov(X21, X0); p.b(".sf_q")
+        p.label(".sf_res")
+        p.mov(X1, X23); p.bl("resolve_url")
+        p.mov(X0, X23); p.bl("strlen"); p.add(X21, X23, X0)
+        p.label(".sf_q")
+        p.mov_imm(W0, ord("?")); p.strb_post(W0, X21, 1)
+        p.mov(X0, X21); p.add_imm(X1, X22, INP_OFF_NAME); p.bl("strcpy_end"); p.mov(X21, X0)
+        p.mov_imm(W0, ord("=")); p.strb_post(W0, X21, 1)
+        # Copy val with space -> '+' URL encoding
+        p.add_imm(X9, X22, INP_OFF_VAL)
+        p.label(".sf_enc")
+        p.ldrb_post(W0, X9, 1); p.cbz(W0, ".sf_go")
+        p.cmp_imm(W0, ord(" ")); p.bne(".sf_st")
+        p.mov_imm(W0, ord("+"))
+        p.label(".sf_st")
+        p.strb_post(W0, X21, 1); p.b(".sf_enc")
+        p.label(".sf_go")
+        p.strb(WZR, X21, 0)
+        p.mov(X0, X23); p.mov_imm(X1, 1); p.bl("navigate_to"); p.bl("x11_present")
+        p.b(".ev_loop")
 
         p.label(".quit")
         p.ldr(X0, STATE, ST_X11_FD)

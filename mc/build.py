@@ -10,13 +10,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from mc.arch64 import X0, X1, X2, X19, X20, X21, X22, X23, X24, STATE
+from mc.arch64 import X0, X1, X2, X3, X4, X6, X19, X20, X21, X22, X23, X24, W5, W6, WZR, STATE
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
 from mc.mod_crypto import emit_crypto
 from mc.mod_tls import (
     emit_tls, TLS_CERT_LEN, TLS_HS_MS, TLS_CERT_ISSUER, TLS_CERT_SUBJ, TLS_CERT_SAN,
-    TLS_CERT_VERIFIED, TLS_CERT_SAN_CNT,
+    TLS_CERT_VERIFIED, TLS_CERT_SAN_CNT, TLS_CERT_FP,
 )
 from mc.syscalls import SYS_close
 from mc.mod_net import emit_net
@@ -77,6 +77,8 @@ def _assemble_browser(
     s_ti_ver    = p.cstr("\nHostname:  ")
     s_ti_vok    = p.cstr("VERIFIED (RFC 6125)")
     s_ti_vbad   = p.cstr("MISMATCH")
+    s_ti_fp     = p.cstr("\nSHA-256:   ")
+    s_hex_up    = p.cstr("0123456789ABCDEF")
     s_ti_fail   = p.cstr("TLS_HANDSHAKE_FAILED\n")
     s_hdr_stat  = p.cstr("STATUS: ")
     s_hdr_url   = p.cstr(" | URL: ")
@@ -156,6 +158,24 @@ def _assemble_browser(
         p.mov_imm(X1, TLS_CERT_VERIFIED); p.add(X1, X24, X1); p.ldr(X1, X1, 0)
         p.adr(X2, s_ti_vok); p.adr(X0, s_ti_vbad); p.cmp_imm(X1, 0); p.csel(X1, X2, X0, "ne")
         p.mov_imm(X0, 1); p.bl("write_cstr")
+        # Format 32-byte X.509 leaf SHA-256 fingerprint as uppercase AA:BB:... hex!
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_fp);   p.bl("write_cstr")
+        p.mov_imm(X1, TLS_CERT_FP); p.add(X1, X24, X1)
+        p.ldr(X2, STATE, ST_PTR_SCRATCH)
+        p.adr(X3, s_hex_up)
+        p.mov_imm(X4, 0)
+        p.label(".fp_hex")
+        p.cmp_imm(X4, 32); p.bhs(".fp_done")
+        p.ldrb_reg(W5, X1, X4)
+        p.lsr_imm(W6, W5, 4); p.ldrb_reg(W6, X3, X6); p.strb_post(W6, X2, 1)
+        p.and_imm(W6, W5, 0xF); p.ldrb_reg(W6, X3, X6); p.strb_post(W6, X2, 1)
+        p.cmp_imm(X4, 31); p.beq(".fp_nocol")
+        p.mov_imm(W6, ord(":")); p.strb_post(W6, X2, 1)
+        p.label(".fp_nocol")
+        p.add_imm(X4, X4, 1); p.b(".fp_hex")
+        p.label(".fp_done")
+        p.strb(WZR, X2, 0)
+        p.mov_imm(X0, 1); p.ldr(X1, STATE, ST_PTR_SCRATCH); p.bl("write_cstr")
         p.mov_imm(X0, 1); p.adr(X1, s_nl);      p.bl("write_cstr")
         p.mov_imm(X0, 0); p.b(".done")
         p.label(".ti_err_cl")

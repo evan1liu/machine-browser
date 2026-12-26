@@ -101,6 +101,19 @@ ST_X11_WM_PROTO    = 0x1D8
 ST_FIND_MATCHES    = 0x1E0  # total matching CMD_TEXT entries
 ST_FIND_CUR        = 0x1E8  # 0-based active match index
 FIND_Q_OFF         = 256    # byte offset inside BUF_STATUS (256..511) for Find query string
+ST_INP_CNT         = 0x1F0  # count of registered HTML <input> form controls (0..4)
+ST_INP_FOCUS       = 0x1F8  # focused text <input> index (-1 if none)
+FORM_INP_OFF       = 1024   # offset inside BUF_URL_INPUT (1024..2047: 4 * 256B widgets)
+CAP_FORM_INP       = 4
+INP_OFF_X          = 0x00   # s32
+INP_OFF_Y          = 0x04   # s32
+INP_OFF_W          = 0x08   # s32
+INP_OFF_H          = 0x0C   # s32
+INP_OFF_VLEN       = 0x10   # u32
+INP_OFF_SUBMIT     = 0x14   # u32 (0=text, 1=submit)
+INP_OFF_NAME       = 0x18   # char[24]
+INP_OFF_ACTION     = 0x30   # char[96]
+INP_OFF_VAL        = 0x90   # char[112]
 
 # Pre-computed buffer base pointers (loaded via single LDR [STATE, #ST_PTR_*])
 ST_PTR_URL         = 0x200
