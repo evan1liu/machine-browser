@@ -656,47 +656,65 @@ def emit_crypto(p: Program) -> None:
     # ==================================================================
 
     # chacha20_block(key32=X0, counter=W1, nonce12=X2, out64=X3)
+    lbl_qr_idx = p.rodata(bytes([
+        0, 4, 8, 12,  1, 5, 9, 13,  2, 6, 10, 14,  3, 7, 11, 15,
+        0, 5, 10, 15, 1, 6, 11, 12, 2, 7, 8, 13,   3, 4, 9, 14,
+    ]), align=4, name="chacha20_qr_idx", dedup=False)
     with p.func("chacha20_block"):
-        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=64)
+        # Stack: [0..63]=init[16], [64..127]=work[16]
+        p.prologue([X19], stack_bytes=128)
         p.mov(X19, X3)                 # out64
 
-        # Build initial 16-word state at [SP+0..63] AND in W0..W15!
+        # Build initial 16-word state at [SP+0..63]
         p.adr(X9, lbl_chacha_c)
-        p.ldp(X10, X11, X9, 0);  p.stp(X10, X11, SP, 0)   # state[0..3]
-        p.ldp(X10, X11, X0, 0);  p.stp(X10, X11, SP, 16)  # state[4..7]
-        p.ldp(X10, X11, X0, 16); p.stp(X10, X11, SP, 32)  # state[8..11]
-        p.str(W1, SP, 48)                                 # state[12] = counter
-        p.ldr(W10, X2, 0); p.str(W10, SP, 52)             # state[13..15] = nonce
+        p.ldp(X10, X11, X9, 0);  p.stp(X10, X11, SP, 0)
+        p.ldp(X10, X11, X0, 0);  p.stp(X10, X11, SP, 16)
+        p.ldp(X10, X11, X0, 16); p.stp(X10, X11, SP, 32)
+        p.str(W1, SP, 48)
+        p.ldr(W10, X2, 0); p.str(W10, SP, 52)
         p.ldr(W10, X2, 4); p.str(W10, SP, 56)
         p.ldr(W10, X2, 8); p.str(W10, SP, 60)
 
-        # Load working state x[0..15] into 16 32-bit registers!
-        # Map: x0..x7 -> W0..W7, x8..x15 -> W20..W27!
-        st_regs = [W0, W1, W2, W3, W4, W5, W6, W7, W20, W21, W22, W23, W24, W25, W26, W27]
-        for i, r in enumerate(st_regs):
-            p.ldr(r, SP, i * 4)
+        # Copy init[0..15] -> work[0..15] at SP+64
+        for off in (0, 16, 32, 48):
+            p.ldp(X10, X11, SP, off); p.stp(X10, X11, SP, 64 + off)
 
-        def qround(ia: int, ib: int, ic: int, id_: int) -> None:
-            a, b, c, d = st_regs[ia], st_regs[ib], st_regs[ic], st_regs[id_]
-            p.add(a, a, b); p.eor(d, d, a); p.ror_imm(d, d, 16)
-            p.add(c, c, d); p.eor(b, b, c); p.ror_imm(b, b, 20)
-            p.add(a, a, b); p.eor(d, d, a); p.ror_imm(d, d, 24)
-            p.add(c, c, d); p.eor(b, b, c); p.ror_imm(b, b, 25)
-
-        p.mov_imm(X9, 10)              # 10 double rounds = 20 rounds
+        p.add_imm(X4, SP, 64)          # X4 = &work[0]
+        p.adr(X5, lbl_qr_idx)          # X5 = qr index table (32B)
+        p.mov_imm(X9, 10)              # 10 double rounds
         p.label(".dround")
-        qround(0, 4, 8, 12);  qround(1, 5, 9, 13);  qround(2, 6, 10, 14); qround(3, 7, 11, 15)
-        qround(0, 5, 10, 15); qround(1, 6, 11, 12); qround(2, 7, 8, 13);  qround(3, 4, 9, 14)
-        p.subs_imm(X9, X9, 1)
-        p.bne(".dround")
+        p.mov_imm(X10, 0)              # 8 quarter rounds
+        p.label(".qloop")
+        p.ldrb_reg(W11, X5, X10); p.add_imm(X10, X10, 1)
+        p.ldrb_reg(W12, X5, X10); p.add_imm(X10, X10, 1)
+        p.ldrb_reg(W13, X5, X10); p.add_imm(X10, X10, 1)
+        p.ldrb_reg(W14, X5, X10); p.add_imm(X10, X10, 1)
+        p.ldr_reg(W0, X4, X11, scaled=True)
+        p.ldr_reg(W1, X4, X12, scaled=True)
+        p.ldr_reg(W2, X4, X13, scaled=True)
+        p.ldr_reg(W3, X4, X14, scaled=True)
+        p.add(W0, W0, W1); p.eor(W3, W3, W0); p.ror_imm(W3, W3, 16)
+        p.add(W2, W2, W3); p.eor(W1, W1, W2); p.ror_imm(W1, W1, 20)
+        p.add(W0, W0, W1); p.eor(W3, W3, W0); p.ror_imm(W3, W3, 24)
+        p.add(W2, W2, W3); p.eor(W1, W1, W2); p.ror_imm(W1, W1, 25)
+        p.str_reg(W0, X4, X11, scaled=True)
+        p.str_reg(W1, X4, X12, scaled=True)
+        p.str_reg(W2, X4, X13, scaled=True)
+        p.str_reg(W3, X4, X14, scaled=True)
+        p.cmp_imm(X10, 32); p.blo(".qloop")
+        p.subs_imm(X9, X9, 1); p.bne(".dround")
 
-        # Add initial state and store little-endian to out64
-        for i, r in enumerate(st_regs):
-            p.ldr(W10, SP, i * 4)
-            p.add(W10, W10, r)
-            p.str(W10, X19, i * 4)
+        # out[i] = init[i] + work[i]
+        p.mov_imm(X10, 0)
+        p.label(".add_out")
+        p.ldr_reg(W0, SP, X10, scaled=True)
+        p.ldr_reg(W1, X4, X10, scaled=True)
+        p.add(W0, W0, W1)
+        p.str_reg(W0, X19, X10, scaled=True)
+        p.add_imm(X10, X10, 1)
+        p.cmp_imm(X10, 16); p.blo(".add_out")
 
-        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=64)
+        p.epilogue([X19], stack_bytes=128)
 
     # chacha20_xor(key32=X0, counter=W1, nonce12=X2, inp=X3, out=X4, len=X5)
     with p.func("chacha20_xor"):
@@ -889,3 +907,244 @@ def emit_crypto(p: Program) -> None:
         p.mov_imm(X0, -1)
         p.label(".done")
         p.epilogue([X19, X20, X21, X22, X23, X24, X25], stack_bytes=80)
+
+    # ==================================================================
+    # 5. Pure Scalar ARMv8-A AES-128-GCM (FIPS 197 + NIST SP 800-38D)
+    #    Enables RFC 8446 §9.1 mandatory TLS_AES_128_GCM_SHA256 (0x1301)!
+    # ==================================================================
+    def _gen_aes_sbox() -> bytes:
+        def gmul(a: int, b: int) -> int:
+            r = 0
+            for _ in range(8):
+                if b & 1:
+                    r ^= a
+                hi = a & 0x80
+                a = (a << 1) & 0xFF
+                if hi:
+                    a ^= 0x1B
+                b >>= 1
+            return r
+        out = bytearray(256)
+        for x in range(256):
+            inv = 0
+            if x:
+                for y in range(1, 256):
+                    if gmul(x, y) == 1:
+                        inv = y
+                        break
+            s = inv
+            for k in (1, 2, 3, 4):
+                s ^= ((inv << k) | (inv >> (8 - k))) & 0xFF
+            out[x] = s ^ 0x63
+        return bytes(out)
+
+    lbl_aes_sbox  = p.rodata(_gen_aes_sbox(), align=8, name="aes_sbox", dedup=False)
+    lbl_aes_rcon  = p.rodata(bytes([0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36]), align=4, name="aes_rcon", dedup=False)
+    lbl_aes_srows = p.rodata(bytes([0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11]), align=4, name="aes_srows", dedup=False)
+
+    # aes128_encrypt_block(key16=X0, in16=X1, out16=X2) — pure leaf FIPS 197 AES-128!
+    # Safe when in16 == out16. Uses stack [0..15]=rk, [16..31]=st, [32..47]=tp.
+    with p.func("aes128_encrypt_block"):
+        p.sub_imm(SP, SP, 48)
+        p.ldp(X7, X8, X0, 0); p.stp(X7, X8, SP, 0)       # rk = key
+        p.ldp(X9, X10, X1, 0)
+        p.eor(X9, X9, X7); p.eor(X10, X10, X8)
+        p.stp(X9, X10, SP, 16)                           # st = in ^ rk
+
+        p.adr(X3, lbl_aes_sbox)
+        p.adr(X4, lbl_aes_rcon)
+        p.adr(X5, lbl_aes_srows)
+        p.mov_imm(W1, 0x11B)                             # GF(2^8) reduction poly for xtime
+        p.mov_imm(X6, 0)                                 # rnd = 0..9
+
+        p.label(".rnd_loop")
+        # 1. Combined SubBytes + ShiftRows: tp[i] = sbox[st[srows[i]]]
+        p.mov_imm(X7, 0)
+        p.add_imm(X14, SP, 16)                           # &st[0]
+        p.add_imm(X15, SP, 32)                           # &tp[0]
+        p.label(".sub_loop")
+        p.ldrb_reg(W8, X5, X7)
+        p.ldrb_reg(W8, X14, X8)
+        p.ldrb_reg(W8, X3, X8)
+        p.strb_reg(W8, X15, X7)
+        p.add_imm(X7, X7, 1)
+        p.cmp_imm(X7, 16); p.blo(".sub_loop")
+
+        # 2. MixColumns (rounds 0..8; round 9 skips directly to AddRoundKey)
+        p.cmp_imm(X6, 9); p.bne(".mc_col")
+        p.ldp(X7, X8, SP, 32); p.stp(X7, X8, SP, 16)
+        p.b(".key_sched")
+
+        p.label(".mc_col")
+        p.ldrb(W8, X15, 0); p.ldrb(W9, X15, 1)
+        p.ldrb(W10, X15, 2); p.ldrb(W11, X15, 3)
+        p.add_imm(X15, X15, 4)
+        p.eor(W12, W8, W9); p.eor(W12, W12, W10); p.eor(W12, W12, W11)  # t = s0^s1^s2^s3
+        p.mov_imm(X0, 4)
+        p.label(".mc_row")
+        p.eor(W13, W8, W9)
+        p.lsl_imm(W13, W13, 1)
+        p.tst_imm(W13, 0x100)
+        p.eor(W7, W13, W1)
+        p.csel(W13, W7, W13, "ne")                       # xtime(s_cur ^ s_next)
+        p.eor(W13, W13, W12)
+        p.eor(W13, W13, W8)
+        p.strb_post(W13, X14, 1)                         # st[c + row]
+        p.mov(W7, W8); p.mov(W8, W9); p.mov(W9, W10); p.mov(W10, W11); p.mov(W11, W7)
+        p.subs_imm(X0, X0, 1); p.bne(".mc_row")
+        p.add_imm(X7, SP, 32)
+        p.cmp(X14, X7); p.blo(".mc_col")
+
+        # 3. On-the-fly AES-128 Key Schedule (rk <- next round key)
+        p.label(".key_sched")
+        p.ldrb(W8, SP, 13); p.ldrb_reg(W8, X3, X8); p.ldrb_reg(W9, X4, X6); p.eor(W8, W8, W9)
+        p.ldrb(W9, SP, 0); p.eor(W8, W8, W9); p.strb(W8, SP, 0)
+        p.ldrb(W8, SP, 14); p.ldrb_reg(W8, X3, X8); p.ldrb(W9, SP, 1); p.eor(W8, W8, W9); p.strb(W8, SP, 1)
+        p.ldrb(W8, SP, 15); p.ldrb_reg(W8, X3, X8); p.ldrb(W9, SP, 2); p.eor(W8, W8, W9); p.strb(W8, SP, 2)
+        p.ldrb(W8, SP, 12); p.ldrb_reg(W8, X3, X8); p.ldrb(W9, SP, 3); p.eor(W8, W8, W9); p.strb(W8, SP, 3)
+        p.ldr(W8, SP, 0)
+        p.ldr(W9, SP, 4);  p.eor(W8, W8, W9); p.str(W8, SP, 4)
+        p.ldr(W9, SP, 8);  p.eor(W8, W8, W9); p.str(W8, SP, 8)
+        p.ldr(W9, SP, 12); p.eor(W8, W8, W9); p.str(W8, SP, 12)
+
+        # 4. AddRoundKey
+        p.ldp(X7, X8, SP, 0)
+        p.ldp(X9, X10, SP, 16)
+        p.eor(X9, X9, X7); p.eor(X10, X10, X8)
+        p.stp(X9, X10, SP, 16)
+        p.add_imm(X6, X6, 1)
+        p.cmp_imm(X6, 10); p.blo(".rnd_loop")
+
+        p.stp(X9, X10, X2, 0)
+        p.add_imm(SP, SP, 48)
+        p.ret()
+
+    # ghash_mul(x16=X0, h16=X1): x16 = x16 * h16 in GF(2^128) (NIST SP 800-38D Alg. 1)
+    with p.func("ghash_mul"):
+        p.ldp(X2, X3, X0, 0); p.rev(X2, X2); p.rev(X3, X3)   # X = (X2, X3) big-endian
+        p.ldp(X4, X5, X1, 0); p.rev(X4, X4); p.rev(X5, X5)   # V = (X4, X5) big-endian
+        p.mov_imm(X6, 0); p.mov_imm(X7, 0)                   # Z = (0, 0)
+        p.movz(X11, 0xE100, 48)                              # R = 0xE1 << 56
+        p.mov_imm(X8, 128)
+        p.label(".gh_loop")
+        p.tbz(X2, 63, ".gh_nox")
+        p.eor(X6, X6, X4); p.eor(X7, X7, X5)
+        p.label(".gh_nox")
+        p.lsl_imm(X2, X2, 1)
+        p.orr(X2, X2, X3, "lsr", 63)
+        p.lsl_imm(X3, X3, 1)
+        p.and_imm(X9, X5, 1)
+        p.lsr_imm(X5, X5, 1)
+        p.orr(X5, X5, X4, "lsl", 63)
+        p.lsr_imm(X4, X4, 1)
+        p.cbz(X9, ".gh_nor")
+        p.eor(X4, X4, X11)
+        p.label(".gh_nor")
+        p.subs_imm(X8, X8, 1); p.bne(".gh_loop")
+        p.rev(X6, X6); p.rev(X7, X7)
+        p.stp(X6, X7, X0, 0)
+        p.ret()
+
+    # _ghash_update(acc16=X0, h16=X1, data=X2, len=X3)
+    with p.func("_ghash_update"):
+        p.prologue([X19, X20, X21, X22], stack_bytes=16)
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2); p.mov(X22, X3)
+        p.label(".gl")
+        p.cmp_imm(X22, 16); p.blo(".grem")
+        p.ldp(X4, X5, X19, 0); p.ldp(X6, X7, X21, 0)
+        p.eor(X4, X4, X6); p.eor(X5, X5, X7); p.stp(X4, X5, X19, 0)
+        p.mov(X0, X19); p.mov(X1, X20); p.bl("ghash_mul")
+        p.add_imm(X21, X21, 16); p.sub_imm(X22, X22, 16)
+        p.b(".gl")
+        p.label(".grem")
+        p.cbz(X22, ".gdone")
+        p.stp(XZR, XZR, SP, 0)
+        p.mov(X0, SP); p.mov(X1, X21); p.mov(X2, X22); p.bl("memcpy")
+        p.ldp(X4, X5, X19, 0); p.ldp(X6, X7, SP, 0)
+        p.eor(X4, X4, X6); p.eor(X5, X5, X7); p.stp(X4, X5, X19, 0)
+        p.mov(X0, X19); p.mov(X1, X20); p.bl("ghash_mul")
+        p.label(".gdone")
+        p.epilogue([X19, X20, X21, X22], stack_bytes=16)
+
+    # _aes128_gcm_ctr(key16=X0, nonce12=X1, inp=X2, out=X3, len=X4) — GCTR from J0+1 (ctr=2)
+    with p.func("_aes128_gcm_ctr"):
+        p.prologue([X19, X20, X21, X22, X23, X24], stack_bytes=32)
+        p.mov(X19, X0); p.mov(X21, X2); p.mov(X22, X3); p.mov(X23, X4)
+        p.ldr(W8, X1, 0); p.ldr(W9, X1, 4); p.ldr(W10, X1, 8)
+        p.str(W8, SP, 0); p.str(W9, SP, 4); p.str(W10, SP, 8)
+        p.mov_imm(W24, 2)
+        p.label(".cloop")
+        p.cbz(X23, ".cdone")
+        p.rev(W8, W24); p.str(W8, SP, 12)
+        p.mov(X0, X19); p.mov(X1, SP); p.add_imm(X2, SP, 16); p.bl("aes128_encrypt_block")
+        p.mov_imm(X20, 16); p.cmp(X23, X20); p.csel(X20, X23, X20, "lo")
+        p.add_imm(X11, SP, 16)
+        p.mov_imm(X8, 0)
+        p.label(".cxor")
+        p.ldrb_reg(W9, X21, X8); p.ldrb_reg(W10, X11, X8)
+        p.eor(W9, W9, W10); p.strb_reg(W9, X22, X8)
+        p.add_imm(X8, X8, 1); p.cmp(X8, X20); p.blo(".cxor")
+        p.add_imm(W24, W24, 1)
+        p.add(X21, X21, X20); p.add(X22, X22, X20); p.sub(X23, X23, X20)
+        p.b(".cloop")
+        p.label(".cdone")
+        p.epilogue([X19, X20, X21, X22, X23, X24], stack_bytes=32)
+
+    # _aes128_gcm_tag(key16=X0, nonce12=X1, aad=X2, alen=X3, ct=X4, clen=X5, tag_out=X6)
+    with p.func("_aes128_gcm_tag"):
+        # Stack: [0..15]=H, [16..31]=S, [32..47]=J0/lens, [48..63]=E_K(J0)
+        p.prologue([X19, X20, X21, X22, X23, X24, X25], stack_bytes=64)
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2); p.mov(X22, X3)
+        p.mov(X23, X4); p.mov(X24, X5); p.mov(X25, X6)
+
+        p.stp(XZR, XZR, SP, 0); p.stp(XZR, XZR, SP, 16)
+        p.mov(X0, X19); p.mov(X1, SP); p.mov(X2, SP); p.bl("aes128_encrypt_block")  # H = E_K(0)
+        p.add_imm(X0, SP, 16); p.mov(X1, SP); p.mov(X2, X21); p.mov(X3, X22); p.bl("_ghash_update")
+        p.add_imm(X0, SP, 16); p.mov(X1, SP); p.mov(X2, X23); p.mov(X3, X24); p.bl("_ghash_update")
+
+        p.lsl_imm(X8, X22, 3); p.rev(X8, X8)
+        p.lsl_imm(X9, X24, 3); p.rev(X9, X9)
+        p.stp(X8, X9, SP, 32)
+        p.add_imm(X0, SP, 16); p.mov(X1, SP); p.add_imm(X2, SP, 32); p.mov_imm(X3, 16); p.bl("_ghash_update")
+
+        p.ldr(W8, X20, 0); p.ldr(W9, X20, 4); p.ldr(W10, X20, 8)
+        p.str(W8, SP, 32); p.str(W9, SP, 36); p.str(W10, SP, 40)
+        p.mov_imm(W8, 0x01000000); p.str(W8, SP, 44)     # J0 = nonce12 || 00000001
+        p.mov(X0, X19); p.add_imm(X1, SP, 32); p.add_imm(X2, SP, 48); p.bl("aes128_encrypt_block")
+
+        p.ldp(X0, X1, SP, 16); p.ldp(X2, X3, SP, 48)
+        p.eor(X0, X0, X2); p.eor(X1, X1, X3)
+        p.stp(X0, X1, X25, 0)
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25], stack_bytes=64)
+
+    # aead_aes128_gcm_seal(key16=X0, nonce12=X1, aad=X2, alen=X3, pt=X4, plen=X5, out_ct_tag=X6)
+    with p.func("aead_aes128_gcm_seal"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25])
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2); p.mov(X22, X3)
+        p.mov(X23, X4); p.mov(X24, X5); p.mov(X25, X6)
+        p.mov(X0, X19); p.mov(X1, X20); p.mov(X2, X23); p.mov(X3, X25); p.mov(X4, X24)
+        p.bl("_aes128_gcm_ctr")
+        p.mov(X0, X19); p.mov(X1, X20); p.mov(X2, X21); p.mov(X3, X22)
+        p.mov(X4, X25); p.mov(X5, X24); p.add(X6, X25, X24)
+        p.bl("_aes128_gcm_tag")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25])
+
+    # aead_aes128_gcm_open(key16=X0, nonce12=X1, aad=X2, alen=X3, ct=X4, clen_notag=X5, out_pt=X6) -> X0: 0=ok, -1=bad
+    with p.func("aead_aes128_gcm_open"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25], stack_bytes=16)
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2); p.mov(X22, X3)
+        p.mov(X23, X4); p.mov(X24, X5); p.mov(X25, X6)
+        p.mov(X0, X19); p.mov(X1, X20); p.mov(X2, X21); p.mov(X3, X22)
+        p.mov(X4, X23); p.mov(X5, X24); p.mov(X6, SP)
+        p.bl("_aes128_gcm_tag")
+        p.add(X9, X23, X24)
+        p.ldp(X0, X1, SP, 0); p.ldp(X2, X3, X9, 0)
+        p.eor(X0, X0, X2); p.eor(X1, X1, X3); p.orr(X0, X0, X1)
+        p.cbnz(X0, ".bad_tag")
+        p.mov(X0, X19); p.mov(X1, X20); p.mov(X2, X23); p.mov(X3, X25); p.mov(X4, X24)
+        p.bl("_aes128_gcm_ctr")
+        p.mov_imm(X0, 0); p.b(".done")
+        p.label(".bad_tag")
+        p.mov_imm(X0, -1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25], stack_bytes=16)

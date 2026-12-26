@@ -10,12 +10,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from mc.arch64 import X0, X1, X2, X3, X4, X6, X19, X20, X21, X22, X23, X24, W5, W6, WZR, STATE
+from mc.arch64 import X0, X1, X2, X3, X4, X6, X19, X20, X21, X22, X23, X24, W5, W6, W9, W10, WZR, STATE
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
 from mc.mod_crypto import emit_crypto
 from mc.mod_tls import (
-    emit_tls, TLS_CERT_LEN, TLS_HS_MS, TLS_CERT_ISSUER, TLS_CERT_SUBJ, TLS_CERT_SAN,
+    emit_tls, TLS_CIPHER, TLS_CERT_LEN, TLS_HS_MS, TLS_CERT_ISSUER, TLS_CERT_SUBJ, TLS_CERT_SAN,
     TLS_CERT_VERIFIED, TLS_CERT_SAN_CNT, TLS_CERT_FP,
 )
 from mc.syscalls import SYS_close
@@ -27,7 +27,7 @@ from mc.mod_render import emit_render
 from mc.mod_x11 import emit_x11
 from mc.state import (
     ST_LOAD_MS, ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN,
-    ST_PTR_URL, ST_PTR_SCRATCH, ST_PTR_TLS, ST_MODE, ST_DUMP_PATH,
+    ST_PTR_URL, ST_PTR_SCRATCH, ST_PTR_TLS, ST_MODE, ST_DUMP_PATH, ST_TLS_FORCE_AES,
     MODE_X11, MODE_DUMP_HTTP, MODE_DUMP_LAYOUT, MODE_DUMP_PPM,
 )
 
@@ -53,21 +53,25 @@ def _assemble_browser(
     s_flg_ppm   = p.cstr("--dump-ppm")
     s_flg_res   = p.cstr("--resolve")
     s_flg_tls   = p.cstr("--tls-info")
+    s_flg_aes   = p.cstr("--tls-aes")
     s_flg_ver   = p.cstr("--version")
     s_flg_help  = p.cstr("--help")
     s_version   = p.cstr("AArch64-MachineBrowser 1.0 (static ELF64, 0 shared libs, pure ARMv8-A machine code)\n")
     s_usage     = p.cstr(
-        "AArch64 Pure Machine-Code Web Browser (Zero libc / Zero OpenSSL / Zero Xlib)\n"
+        "AArch64 Pure Machine-Code Web Browser (Zero libc/OpenSSL/Xlib)\n"
         "Usage:\n"
-        "  ./browser [url]                       Open interactive raw X11 GUI (default: about:home)\n"
-        "  ./browser --dump-ppm <out.ppm> <url>  Render page + browser chrome to PPM\n"
-        "  ./browser --dump-layout <url>         Dump parsed HTML5/CSS layout & links\n"
-        "  ./browser --dump-http <url>           Fetch raw HTTP/HTTPS body to stdout\n"
-        "  ./browser --tls-info <host>           Run live TLS 1.3 handshake & parse X.509 cert\n"
-        "  ./browser --resolve <base> <href>     Resolve relative URL\n"
-        "  ./browser --version                   Print version info\n"
+        "  ./browser [url]                    Interactive X11 GUI (default: about:home)\n"
+        "  ./browser --dump-ppm <f> <url>     Render page + chrome to PPM\n"
+        "  ./browser --dump-layout <url>      Dump HTML5/CSS layout & links\n"
+        "  ./browser --dump-http <url>        Fetch HTTP/HTTPS body to stdout\n"
+        "  ./browser [--tls-aes] --tls-info <h> TLS 1.3 handshake & X.509 cert\n"
+        "  ./browser --resolve <base> <href>  Resolve relative URL\n"
+        "  ./browser --version                Print version\n"
     )
-    s_ti_hdr    = p.cstr("TLS 1.3 Pure AArch64 Handshake: OK\nCipher:    TLS_CHACHA20_POLY1305_SHA256 (0x1303)\nKeyExch:   X25519 (Curve25519 RFC 7748)\nHost:      ")
+    s_ti_hdr    = p.cstr("TLS 1.3 Pure AArch64 Handshake: OK\nCipher:    ")
+    s_ti_c_ch   = p.cstr("TLS_CHACHA20_POLY1305_SHA256 (0x1303)")
+    s_ti_c_aes  = p.cstr("TLS_AES_128_GCM_SHA256 (0x1301)")
+    s_ti_kx     = p.cstr("\nKeyExch:   X25519 (Curve25519 RFC 7748)\nHost:      ")
     s_ti_ms     = p.cstr("\nHandshake: ")
     s_ti_ms_u   = p.cstr(" ms\nLeafCert:  ")
     s_ti_der    = p.cstr(" bytes DER\nIssuerCN:  ")
@@ -98,7 +102,16 @@ def _assemble_browser(
         p.cmp_imm(X19, 2)
         p.blt(".run_x11")
 
-        p.ldr(X21, X20, 8)             # argv[1]
+        # Optional composable --tls-aes modifier before any command/URL!
+        p.ldr(X21, X20, 8)
+        p.mov(X0, X21); p.adr(X1, s_flg_aes); p.bl("strcmp")
+        p.cbnz(X0, ".parse_args")
+        p.mov_imm(X0, 1); p.str(X0, STATE, ST_TLS_FORCE_AES)
+        p.add_imm(X20, X20, 8); p.sub_imm(X19, X19, 1)
+        p.cmp_imm(X19, 2); p.blt(".run_x11")
+        p.ldr(X21, X20, 8)
+
+        p.label(".parse_args")
 
         # --help
         p.mov(X0, X21); p.adr(X1, s_flg_help); p.bl("strcmp")
@@ -141,6 +154,10 @@ def _assemble_browser(
         p.mov(X0, X23); p.syscall(SYS_close)
         p.ldr(X24, STATE, ST_PTR_TLS)
         p.mov_imm(X0, 1); p.adr(X1, s_ti_hdr);  p.bl("write_cstr")
+        p.ldr(W9, X24, TLS_CIPHER); p.mov_imm(W10, 0x1301)
+        p.adr(X2, s_ti_c_aes); p.adr(X0, s_ti_c_ch); p.cmp(W9, W10); p.csel(X1, X2, X0, "eq")
+        p.mov_imm(X0, 1); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.adr(X1, s_ti_kx);   p.bl("write_cstr")
         p.mov_imm(X0, 1); p.mov(X1, X22);       p.bl("write_cstr")
         p.mov_imm(X0, 1); p.adr(X1, s_ti_ms);   p.bl("write_cstr")
         p.mov_imm(X0, 1); p.ldr(X1, X24, TLS_HS_MS); p.bl("write_u64")
@@ -301,14 +318,16 @@ def build_browser(has_tls: bool = True, strip: bool = False) -> tuple[bytes, dic
 
 
 def write_outputs(elf: bytes, info: dict, prog: Program, out_path: str | None = None) -> str:
+    is_default = out_path is None
     out_path = out_path or os.path.join(ROOT, "browser")
     with open(out_path, "wb") as f:
         f.write(elf)
     os.chmod(out_path, os.stat(out_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
-    manifest_path = os.path.join(ROOT, "browser.manifest.txt")
-    with open(manifest_path, "w") as f:
-        f.write(prog.format_hex_manifest(info))
+    if is_default:
+        manifest_path = os.path.join(ROOT, "browser.manifest.txt")
+        with open(manifest_path, "w") as f:
+            f.write(prog.format_hex_manifest(info))
 
     print(
         f"Emitted {out_path}: {info['total_size']} bytes "

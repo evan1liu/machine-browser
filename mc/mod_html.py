@@ -210,36 +210,45 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         ("darkgray",    0x374151),
         ("transparent", COLOR_NONE),
     ]
-    # Packed table-driven named CSS colors: 16 bytes each (u8 len, char[11] name, u32le rgb) + zero sentinel!
+    # Packed variable-length named CSS colors: [u8 len, u32le rgb, name[len]] + [0] sentinel!
     color_tbl = bytearray()
     for name, rgb in named_colors:
         nb = name.encode("ascii")
-        assert len(nb) <= 11
-        color_tbl += bytes([len(nb)]) + nb.ljust(11, b"\x00") + struct.pack("<I", rgb)
-    color_tbl += bytes(16)
-    lbl_color_tbl = p.rodata(bytes(color_tbl), align=4, name="css_named_colors", dedup=False)
+        color_tbl += struct.pack("<BI", len(nb), rgb) + nb
+    color_tbl += b"\x00"
+    lbl_color_tbl = p.rodata(bytes(color_tbl), align=1, name="css_named_colors", dedup=False)
 
     s_rgb_pfx = p.cstr("rgb(")
 
-    # CSS property names
-    p_color      = p.cstr("color")
-    p_bgcolor    = p.cstr("background-color")
-    p_bg         = p.cstr("background")
-    p_fsize      = p.cstr("font-size")
-    p_fweight    = p.cstr("font-weight")
-    p_margin     = p.cstr("margin")
-    p_mar_t      = p.cstr("margin-top")
-    p_mar_b      = p.cstr("margin-bottom")
-    p_mar_l      = p.cstr("margin-left")
-    p_padding    = p.cstr("padding")
-    p_pad_t      = p.cstr("padding-top")
-    p_pad_l      = p.cstr("padding-left")
-    p_border     = p.cstr("border")
-    p_bd_col     = p.cstr("border-color")
-    p_display    = p.cstr("display")
-    p_talign     = p.cstr("text-align")
-    p_width      = p.cstr("width")
-    p_maxwidth   = p.cstr("max-width")
+    # Packed variable-length CSS property descriptors: [u8 len, u8 kind, u8 off, u8 bit, name[len]] + [0] sentinel!
+    # kind: 0=simple color, 1=simple len, 2..9=special handlers (font-weight, margin, padding, border, border-color, display, text-align, width)
+    css_prop_defs = [
+        ("color",            0, RULE_OFF_COLOR,  0),
+        ("background-color", 0, RULE_OFF_BG,     1),
+        ("background",       0, RULE_OFF_BG,     1),
+        ("font-size",        1, RULE_OFF_FSIZE,  2),
+        ("margin-top",       1, RULE_OFF_MAR_Y,  3),
+        ("margin-bottom",    1, RULE_OFF_MAR_Y,  3),
+        ("margin-left",      1, RULE_OFF_MAR_X,  4),
+        ("padding-top",      1, RULE_OFF_PAD_Y,  5),
+        ("padding-left",     1, RULE_OFF_PAD_X,  6),
+        ("font-weight",      2, 0, 0),
+        ("margin",           3, 0, 0),
+        ("padding",          4, 0, 0),
+        ("border",           5, 0, 0),
+        ("border-color",     6, 0, 0),
+        ("display",          7, 0, 0),
+        ("text-align",       8, 0, 0),
+        ("width",            9, 0, 0),
+        ("max-width",        9, 0, 0),
+    ]
+    css_prop_tbl = bytearray()
+    for pname, kind, foff, mbit in css_prop_defs:
+        nb = pname.encode("ascii")
+        css_prop_tbl += bytes([len(nb), kind, foff, mbit]) + nb
+    css_prop_tbl += b"\x00"
+    lbl_css_prop_tbl = p.rodata(bytes(css_prop_tbl), align=1, name="css_prop_defs", dedup=False)
+
     p_bold       = p.cstr("bold")
     p_none       = p.cstr("none")
     p_flex       = p.cstr("flex")
@@ -272,14 +281,13 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         ("ldquo", ord('"')),
         ("trade", ord("T")),
     ]
-    # Packed table-driven HTML entities: 8 bytes each (u8 len, u8 ch, char[6] name) + zero sentinel!
+    # Packed variable-length HTML entities: [u8 len, u8 ch, name[len]] + [0] sentinel!
     ent_tbl = bytearray()
     for name, ch in entities:
         nb = name.encode("ascii")
-        assert len(nb) <= 6
-        ent_tbl += bytes([len(nb), ch]) + nb.ljust(6, b"\x00")
-    ent_tbl += bytes(8)
-    lbl_ent_tbl = p.rodata(bytes(ent_tbl), align=4, name="html_named_entities", dedup=False)
+        ent_tbl += bytes([len(nb), ch]) + nb
+    ent_tbl += b"\x00"
+    lbl_ent_tbl = p.rodata(bytes(ent_tbl), align=1, name="html_named_entities", dedup=False)
 
     # Double-NUL-terminated tag lists for compact table-driven matching
     lbl_void_tags   = p.rodata(b"meta\0link\0area\0base\0col\0wbr\0source\0\0", align=1)
@@ -287,80 +295,81 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
     lbl_block_divs  = p.rodata(b"div\0section\0article\0main\0header\0footer\0nav\0aside\0form\0center\0dl\0\0", align=1)
     lbl_ac_same     = p.rodata(b"li\0p\0tr\0td\0th\0\0", align=1)
 
-    # HTML tag & attribute names
-    t_html       = p.cstr("html")
-    t_head       = p.cstr("head")
+    # Packed variable-length UA default tag styles: [u8 len, u8 disp, u8 cw, u8 flg, u8 my, u8 ind, u8 spec, name[len], 0] + [0] sentinel!
+    # spec bits: bit0=set SF_MAR_Y, bit1=clear FLG_LIST_OL (ul), bit2=set LV_NEED_SPACE (th)
+    ua_tag_defs = [
+        ("h1",     1, 16, FLG_BOLD,      14, 0,  1),
+        ("h2",     1, 12, FLG_BOLD,      12, 0,  1),
+        ("h3",     1, 10, FLG_BOLD,      10, 0,  1),
+        ("h4",     1,  8, FLG_BOLD,       8, 0,  1),
+        ("h5",     1,  8, FLG_BOLD,       8, 0,  1),
+        ("h6",     1,  8, FLG_BOLD,       8, 0,  1),
+        ("dt",     1,  8, FLG_BOLD,       8, 0,  1),
+        ("p",      1,  0, 0,             10, 0,  1),
+        ("dd",     1,  0, 0,              0, 24, 0),
+        ("ul",     1,  0, 0,              6, 24, 3),
+        ("ol",     1,  0, FLG_LIST_OL,    6, 28, 1),
+        ("li",     1,  0, 0,              4, 0,  0),
+        ("table",  1,  0, 0,              6, 0,  1),
+        ("tr",     1,  0, 0,              2, 0,  0),
+        ("th",     0,  0, FLG_BOLD,       0, 0,  4),
+        ("b",      0,  0, FLG_BOLD,       0, 0,  0),
+        ("strong", 0,  0, FLG_BOLD,       0, 0,  0),
+        ("i",      0,  0, FLG_ITALIC,     0, 0,  0),
+        ("em",     0,  0, FLG_ITALIC,     0, 0,  0),
+        ("u",      0,  0, FLG_UNDERLINE,  0, 0,  0),
+    ]
+    ua_tbl = bytearray()
+    for tname, disp, cw, flg, my, ind, spec in ua_tag_defs:
+        nb = tname.encode("ascii")
+        ua_tbl += bytes([len(nb), disp, cw, flg, my, ind, spec]) + nb + b"\x00"
+    ua_tbl += b"\x00"
+    lbl_ua_tbl = p.rodata(bytes(ua_tbl), align=1, name="html_ua_defaults", dedup=False)
+
+    # HTML tag names (only those directly matched individually; list/table-matched tags live above!)
     t_title      = p.cstr("title")
     t_style      = p.cstr("style")
     t_script     = p.cstr("script")
-    t_noscript   = p.cstr("noscript")
-    t_svg        = p.cstr("svg")
-    t_template   = p.cstr("template")
     t_body       = p.cstr("body")
-    t_h1         = p.cstr("h1")
-    t_h2         = p.cstr("h2")
-    t_h3         = p.cstr("h3")
-    t_h4         = p.cstr("h4")
-    t_h5         = p.cstr("h5")
-    t_h6         = p.cstr("h6")
-    t_p          = p.cstr("p")
-    t_div        = p.cstr("div")
-    t_section    = p.cstr("section")
-    t_article    = p.cstr("article")
-    t_main       = p.cstr("main")
-    t_header     = p.cstr("header")
-    t_footer     = p.cstr("footer")
-    t_nav        = p.cstr("nav")
-    t_aside      = p.cstr("aside")
     t_form       = p.cstr("form")
-    t_center     = p.cstr("center")
-    t_ul         = p.cstr("ul")
-    t_ol         = p.cstr("ol")
     t_li         = p.cstr("li")
     t_pre        = p.cstr("pre")
     t_code       = p.cstr("code")
     t_blockquote = p.cstr("blockquote")
-    t_table      = p.cstr("table")
-    t_tr         = p.cstr("tr")
     t_td         = p.cstr("td")
     t_th         = p.cstr("th")
     t_a          = p.cstr("a")
-    t_b          = p.cstr("b")
-    t_strong     = p.cstr("strong")
-    t_i          = p.cstr("i")
-    t_em         = p.cstr("em")
-    t_u          = p.cstr("u")
     t_mark       = p.cstr("mark")
-    t_span       = p.cstr("span")
     t_br         = p.cstr("br")
     t_hr         = p.cstr("hr")
     t_img        = p.cstr("img")
-    t_meta       = p.cstr("meta")
-    t_link       = p.cstr("link")
     t_input      = p.cstr("input")
-    t_area       = p.cstr("area")
-    t_base       = p.cstr("base")
-    t_col        = p.cstr("col")
-    t_wbr        = p.cstr("wbr")
-    t_source     = p.cstr("source")
     t_dt         = p.cstr("dt")
     t_dd         = p.cstr("dd")
-    t_dl         = p.cstr("dl")
 
-    a_href       = p.cstr("href")
-    a_style      = p.cstr("style")
-    a_class      = p.cstr("class")
-    a_id         = p.cstr("id")
-    a_bgcolor    = p.cstr("bgcolor")
-    a_alt        = p.cstr("alt")
-    a_src        = p.cstr("src")
-    a_action     = p.cstr("action")
-    a_name       = p.cstr("name")
-    a_type       = p.cstr("type")
-    a_value      = p.cstr("value")
-    a_placeholder = p.cstr("placeholder")
-    a_method     = p.cstr("method")
-    t_form       = p.cstr("form")
+    # Packed table-driven HTML attribute descriptors: 16 B each (u8 len, u8 pad, u16 dst_off, u16 max_len, char[10] name? max=11 -> 16B: u8 len, u16 dst_off, u16 max_len, char[11] name!)
+    attr_defs = [
+        ("href",        LAY_HREF_BUF,   250),
+        ("style",       LAY_STYLE_BUF,  500),
+        ("class",       LAY_CLASS_BUF,  250),
+        ("id",          LAY_ID_BUF,      60),
+        ("bgcolor",     LAY_BGATTR_BUF,  60),
+        ("alt",         LAY_ALT_BUF,    120),
+        ("src",         LAY_SRC_BUF,    250),
+        ("action",      LAY_ACT_ATTR,    94),
+        ("name",        LAY_NAME_BUF,    22),
+        ("type",        LAY_TYPE_BUF,    20),
+        ("value",       LAY_VAL_BUF,     90),
+        ("placeholder", LAY_PH_BUF,      60),
+        ("method",      LAY_METHOD_BUF,  14),
+    ]
+    attr_tbl = bytearray()
+    for aname, doff, mlen in attr_defs:
+        nb = aname.encode("ascii")
+        attr_tbl += struct.pack("<BHH", len(nb), doff, mlen) + nb
+    attr_tbl += b"\x00"
+    lbl_attr_tbl = p.rodata(bytes(attr_tbl), align=1, name="html_attr_defs", dedup=False)
+
     v_post       = p.cstr("post")
     v_submit     = p.cstr("submit")
     v_button     = p.cstr("button")
@@ -400,7 +409,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
     # Supports #RRGGBB, #RGB, rgb(r,g,b), and 19 standard CSS color names.
     # ==================================================================
     with p.func("parse_css_color"):
-        p.prologue([X19, X20, X21])
+        p.prologue([X19, X20, X21, X22])
         p.mov(X19, X0)
         p.mov(X20, X1)
         # Trim leading spaces
@@ -453,29 +462,31 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.add_imm(X19, X19, 4)
         p.sub_imm(X20, X20, 4)
         p.mov_imm(X21, 0)              # packed rgb
-        # Parse 3 decimal channels
-        for ch_i in range(3):
-            p.label(f".rgb_s{ch_i}")
-            p.cbz(X20, ".fail")
-            p.ldrb(W0, X19, 0)
-            p.sub_imm(W1, W0, ord("0"))
-            p.cmp_imm(W1, 9)
-            p.bls(f".rgb_n{ch_i}")
-            p.add_imm(X19, X19, 1)
-            p.sub_imm(X20, X20, 1)
-            p.b(f".rgb_s{ch_i}")
-            p.label(f".rgb_n{ch_i}")
-            p.mov(X0, X19)
-            p.mov(X1, X20)
-            p.bl("atoi_u64")
-            p.cbz(X1, ".fail")
-            p.cmp_imm(X0, 255)
-            p.mov_imm(X2, 255)
-            p.csel(X0, X2, X0, "hi")
-            p.lsl_imm(X21, X21, 8)
-            p.orr(X21, X21, X0)
-            p.add(X19, X19, X1)
-            p.sub(X20, X20, X1)
+        p.mov_imm(X22, 3)              # 3 decimal channels
+        p.label(".rgb_ch")
+        p.label(".rgb_s")
+        p.cbz(X20, ".fail")
+        p.ldrb(W0, X19, 0)
+        p.sub_imm(W1, W0, ord("0"))
+        p.cmp_imm(W1, 9)
+        p.bls(".rgb_n")
+        p.add_imm(X19, X19, 1)
+        p.sub_imm(X20, X20, 1)
+        p.b(".rgb_s")
+        p.label(".rgb_n")
+        p.mov(X0, X19)
+        p.mov(X1, X20)
+        p.bl("atoi_u64")
+        p.cbz(X1, ".fail")
+        p.cmp_imm(X0, 255)
+        p.mov_imm(X2, 255)
+        p.csel(X0, X2, X0, "hi")
+        p.lsl_imm(X21, X21, 8)
+        p.orr(X21, X21, X0)
+        p.add(X19, X19, X1)
+        p.sub(X20, X20, X1)
+        p.subs_imm(X22, X22, 1)
+        p.bne(".rgb_ch")
         p.mov(X0, X21)
         p.mov_imm(X1, 1)
         p.b(".done")
@@ -501,18 +512,18 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.label(".nc_loop")
         p.ldrb(W10, X9, 0); p.cbz(W10, ".fail")
         p.cmp(X21, X10); p.bne(".nc_next")
-        p.mov(X0, X19); p.add_imm(X1, X9, 1); p.mov(X2, X10)
+        p.mov(X0, X19); p.add_imm(X1, X9, 5); p.mov(X2, X10)
         p.bl("memcasecmp")
         p.cbnz(X0, ".nc_next")
-        p.ldr(W0, X9, 12); p.mov_imm(X1, 1); p.b(".done")
+        p.add_imm(X1, X9, 1); p.ldr(W0, X1, 0); p.mov_imm(X1, 1); p.b(".done")
         p.label(".nc_next")
-        p.add_imm(X9, X9, 16); p.b(".nc_loop")
+        p.add(X9, X9, X10); p.add_imm(X9, X9, 5); p.b(".nc_loop")
 
         p.label(".fail")
         p.mov_imm(X0, 0)
         p.mov_imm(X1, 0)
         p.label(".done")
-        p.epilogue([X19, X20, X21])
+        p.epilogue([X19, X20, X21, X22])
 
     # ==================================================================
     # parse_css_len(ptr=X0, len=X1) -> X0: pixels (u64), X1: bytes consumed (0=fail)
@@ -717,65 +728,43 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.b(".v_rtrim")
 
         p.label(".dispatch_prop")
-        # Helper macro in Python to check property match (X22, X23)
-        def check_prop(plbl: str, plen: int, target: str) -> None:
-            skip = p.fresh("np")
-            p.cmp_imm(X23, plen)
-            p.bne(skip)
-            p.mov(X0, X22)
-            p.adr(X1, plbl)
-            p.mov_imm(X2, plen)
-            p.bl("memcasecmp")
-            p.cbz(X0, target)
-            p.label(skip)
+        # Table-driven CSS property dispatcher (20 B per entry: u8 len, u8 kind, u8 off, u8 bit, char[16] name)
+        p.adr(X9, lbl_css_prop_tbl)
+        p.label(".prop_loop")
+        p.ldrb(W10, X9, 0); p.cbz(W10, ".decl_loop")
+        p.cmp(X23, X10); p.bne(".prop_next")
+        p.mov(X0, X22); p.add_imm(X1, X9, 4); p.mov(X2, X10)
+        p.bl("memcasecmp")
+        p.cbnz(X0, ".prop_next")
+        p.ldrb(W11, X9, 1)
+        p.ldrb(W22, X9, 2)             # dead prop_start -> field_off
+        p.ldrb(W23, X9, 3)             # dead prop_len   -> mask_bit
+        p.cbz(W11, ".do_simple_col")
+        p.cmp_imm(W11, 1); p.beq(".do_simple_len")
+        p.cmp_imm(W11, 2); p.beq(".do_fweight")
+        p.cmp_imm(W11, 3); p.beq(".do_margin")
+        p.cmp_imm(W11, 4); p.beq(".do_padding")
+        p.cmp_imm(W11, 5); p.beq(".do_border")
+        p.cmp_imm(W11, 6); p.beq(".do_bd_col")
+        p.cmp_imm(W11, 7); p.beq(".do_display")
+        p.cmp_imm(W11, 8); p.beq(".do_align")
+        p.b(".do_width")
+        p.label(".prop_next")
+        p.add(X9, X9, X10); p.add_imm(X9, X9, 4); p.b(".prop_loop")
 
-        check_prop(p_color,    5,  ".do_color")
-        check_prop(p_bgcolor, 16,  ".do_bg")
-        check_prop(p_bg,      10,  ".do_bg")
-        check_prop(p_fsize,    9,  ".do_fsize")
-        check_prop(p_fweight, 11,  ".do_fweight")
-        check_prop(p_margin,   6,  ".do_margin")
-        check_prop(p_mar_t,   10,  ".do_mar_y")
-        check_prop(p_mar_b,   13,  ".do_mar_y")
-        check_prop(p_mar_l,   11,  ".do_mar_x")
-        check_prop(p_padding,  7,  ".do_padding")
-        check_prop(p_pad_t,   11,  ".do_pad_y")
-        check_prop(p_pad_l,   12,  ".do_pad_x")
-        check_prop(p_border,   6,  ".do_border")
-        check_prop(p_bd_col,  12,  ".do_bd_col")
-        check_prop(p_display,  7,  ".do_display")
-        check_prop(p_talign,  10,  ".do_align")
-        check_prop(p_width,    5,  ".do_width")
-        check_prop(p_maxwidth, 9,  ".do_width")
-        p.b(".decl_loop")
-
-        # --- color ---
-        p.label(".do_color")
+        p.label(".do_simple_col")
         p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_color")
-        p.cbz(X1, ".decl_loop")
-        p.str(W0, X21, RULE_OFF_COLOR)
-        p.ldr(W2, X21, RULE_OFF_MASK)
-        p.orr_imm(W2, W2, CSS_M_COLOR)
-        p.str(W2, X21, RULE_OFF_MASK)
-        p.b(".decl_loop")
+        p.b(".do_simple_store")
 
-        # --- background / background-color ---
-        p.label(".do_bg")
-        p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_color")
-        p.cbz(X1, ".decl_loop")
-        p.str(W0, X21, RULE_OFF_BG)
-        p.ldr(W2, X21, RULE_OFF_MASK)
-        p.orr_imm(W2, W2, CSS_M_BG)
-        p.str(W2, X21, RULE_OFF_MASK)
-        p.b(".decl_loop")
-
-        # --- font-size ---
-        p.label(".do_fsize")
+        p.label(".do_simple_len")
         p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_len")
+
+        p.label(".do_simple_store")
         p.cbz(X1, ".decl_loop")
-        p.str(W0, X21, RULE_OFF_FSIZE)
+        p.str_reg(W0, X21, X22)
+        p.mov_imm(W3, 1); p.lsl(W3, W3, W23)
         p.ldr(W2, X21, RULE_OFF_MASK)
-        p.orr_imm(W2, W2, CSS_M_FSIZE)
+        p.orr(W2, W2, W3)
         p.str(W2, X21, RULE_OFF_MASK)
         p.b(".decl_loop")
 
@@ -844,24 +833,6 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.str(W0, X21, RULE_OFF_MAR_X)
         p.b(".decl_loop")
 
-        p.label(".do_mar_y")
-        p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_len")
-        p.cbz(X1, ".decl_loop")
-        p.str(W0, X21, RULE_OFF_MAR_Y)
-        p.ldr(W2, X21, RULE_OFF_MASK)
-        p.orr_imm(W2, W2, CSS_M_MAR_Y)
-        p.str(W2, X21, RULE_OFF_MASK)
-        p.b(".decl_loop")
-
-        p.label(".do_mar_x")
-        p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_len")
-        p.cbz(X1, ".decl_loop")
-        p.str(W0, X21, RULE_OFF_MAR_X)
-        p.ldr(W2, X21, RULE_OFF_MASK)
-        p.orr_imm(W2, W2, CSS_M_MAR_X)
-        p.str(W2, X21, RULE_OFF_MASK)
-        p.b(".decl_loop")
-
         # --- padding ---
         p.label(".do_padding")
         p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_len")
@@ -870,24 +841,6 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.str(W0, X21, RULE_OFF_PAD_X)
         p.ldr(W2, X21, RULE_OFF_MASK)
         p.orr_imm(W2, W2, CSS_M_PAD_Y | CSS_M_PAD_X)
-        p.str(W2, X21, RULE_OFF_MASK)
-        p.b(".decl_loop")
-
-        p.label(".do_pad_y")
-        p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_len")
-        p.cbz(X1, ".decl_loop")
-        p.str(W0, X21, RULE_OFF_PAD_Y)
-        p.ldr(W2, X21, RULE_OFF_MASK)
-        p.orr_imm(W2, W2, CSS_M_PAD_Y)
-        p.str(W2, X21, RULE_OFF_MASK)
-        p.b(".decl_loop")
-
-        p.label(".do_pad_x")
-        p.mov(X0, X24); p.mov(X1, X25); p.bl("parse_css_len")
-        p.cbz(X1, ".decl_loop")
-        p.str(W0, X21, RULE_OFF_PAD_X)
-        p.ldr(W2, X21, RULE_OFF_MASK)
-        p.orr_imm(W2, W2, CSS_M_PAD_X)
         p.str(W2, X21, RULE_OFF_MASK)
         p.b(".decl_loop")
 
@@ -1337,7 +1290,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.cbnz(X0, ".ne_next")
         p.ldrb(W0, X9, 1); p.b(".ok_ent")
         p.label(".ne_next")
-        p.add_imm(X9, X9, 8); p.b(".ne_loop")
+        p.add(X9, X9, X10); p.add_imm(X9, X9, 2); p.b(".ne_loop")
 
         p.label(".literal_amp")
         p.mov_imm(X0, ord("&"))
@@ -1861,14 +1814,13 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(X9, LAY_VARS)
         p.add(X24, X23, X9)            # X24 = LV
 
-        # Clear per-tag attribute scratch buffers (first byte = 0)
+        # Clear per-tag attribute scratch buffers (first byte = 0; all offsets < 0x1000 -> single STRB!)
         for off in (
             LAY_ID_BUF, LAY_CLASS_BUF, LAY_STYLE_BUF, LAY_HREF_BUF,
             LAY_BGATTR_BUF, LAY_ALT_BUF, LAY_SRC_BUF,
             LAY_NAME_BUF, LAY_TYPE_BUF, LAY_VAL_BUF, LAY_PH_BUF, LAY_ACT_ATTR, LAY_METHOD_BUF,
         ):
-            p.mov_imm(X9, off)
-            p.strb_reg(WZR, X23, X9)
+            p.strb(WZR, X23, off)
         p.str(XZR, X24, LV_SRC_PTR)
         p.str(XZR, X24, LV_SRC_LEN)
 
@@ -1943,33 +1895,23 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.str(X9, SP, 0)
         p.str(X10, SP, 8)
 
-        attr_targets = [
-            (a_href,        4, LAY_HREF_BUF,   250),
-            (a_style,       5, LAY_STYLE_BUF,  500),
-            (a_class,       5, LAY_CLASS_BUF,  250),
-            (a_id,          2, LAY_ID_BUF,      60),
-            (a_bgcolor,     7, LAY_BGATTR_BUF,  60),
-            (a_alt,         3, LAY_ALT_BUF,    120),
-            (a_src,         3, LAY_SRC_BUF,    250),
-            (a_action,      6, LAY_ACT_ATTR,    94),
-            (a_name,        4, LAY_NAME_BUF,    22),
-            (a_type,        4, LAY_TYPE_BUF,    20),
-            (a_value,       5, LAY_VAL_BUF,     90),
-            (a_placeholder, 11, LAY_PH_BUF,     60),
-            (a_method,      6, LAY_METHOD_BUF,  14),
-        ]
-        for albl, alen, dst_off, max_len in attr_targets:
-            nxt = p.fresh("na")
-            p.cmp_imm(X26, alen); p.bne(nxt)
-            p.mov(X0, X25); p.adr(X1, albl); p.mov_imm(X2, alen)
-            p.bl("memcasecmp")
-            p.cbnz(X0, nxt)
-            if dst_off == LAY_SRC_BUF:
-                p.ldr(X1, SP, 0); p.ldr(X2, SP, 8)
-                p.str(X1, X24, LV_SRC_PTR); p.str(X2, X24, LV_SRC_LEN)
-            p.mov_imm(X0, dst_off); p.mov_imm(X3, max_len); p.b(".attr_copy_dst")
-            p.label(nxt)
-        p.b(".attr_loop")
+        # Table-driven HTML attribute matcher (16 B per descriptor: u8 len, u16 dst_off, u16 max_len, char[11] name)
+        p.adr(X9, lbl_attr_tbl)
+        p.label(".ad_loop")
+        p.ldrb(W10, X9, 0); p.cbz(W10, ".attr_loop")
+        p.cmp(X26, X10); p.bne(".ad_next")
+        p.mov(X0, X25); p.add_imm(X1, X9, 5); p.mov(X2, X10)
+        p.bl("memcasecmp")
+        p.cbnz(X0, ".ad_next")
+        # Matched! Load dst_off (u16 at +1) and max_len (u16 at +3)
+        p.ldrb(W0, X9, 1); p.ldrb(W1, X9, 2); p.orr(W0, W0, W1, "lsl", 8)
+        p.ldrb(W3, X9, 3); p.ldrb(W4, X9, 4); p.orr(W3, W3, W4, "lsl", 8)
+        p.mov_imm(W1, LAY_SRC_BUF); p.cmp(W0, W1); p.bne(".attr_copy_dst")
+        p.ldr(X1, SP, 0); p.ldr(X2, SP, 8)
+        p.str(X1, X24, LV_SRC_PTR); p.str(X2, X24, LV_SRC_LEN)
+        p.b(".attr_copy_dst")
+        p.label(".ad_next")
+        p.add(X9, X9, X10); p.add_imm(X9, X9, 5); p.b(".ad_loop")
 
         # Shared attribute copy tail (X0=dst_off, X3=max_len, [SP+0]=val_ptr, [SP+8]=val_len)
         p.label(".attr_copy_dst")
@@ -2024,8 +1966,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
             # Only execute inline <script> (no src= attribute and not inside hidden subtree)
             p.ldr(X0, X24, LV_HIDDEN_DEPTH)
             p.cmp_imm(X0, 0); p.bge(".push_element")
-            p.mov_imm(X9, LAY_SRC_BUF); p.add(X0, X23, X9)
-            p.ldrb(W1, X0, 0)
+            p.ldrb(W1, X23, LAY_SRC_BUF)
             p.cbnz(W1, ".push_element")
             p.mov_imm(X0, 1)
             p.str(X0, X24, LV_IN_SCRIPT)
@@ -2091,8 +2032,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
             p.b(".done")
         p.label(".img_alt_fallback")
         # If alt text exists, render subtle [IMG: alt] badge
-        p.mov_imm(X9, LAY_ALT_BUF)
-        p.add(X25, X23, X9)
+        p.add_imm(X25, X23, LAY_ALT_BUF)
         p.ldrb(W0, X25, 0)
         p.cbz(W0, ".done")
         p.adr(X0, s_img_open); p.mov_imm(X1, 6); p.mov_imm(X2, 1); p.bl("_lay_emit_word")
@@ -2103,10 +2043,10 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
 
         # --- <form action="..." method="get|post">: capture action & method ---
         p.label(".tag_form")
-        p.mov_imm(X9, LAY_FORM_ACTION); p.add(X0, X23, X9)
-        p.mov_imm(X9, LAY_ACT_ATTR);    p.add(X1, X23, X9)
+        p.add_imm(X0, X23, LAY_FORM_ACTION)
+        p.add_imm(X1, X23, LAY_ACT_ATTR)
         p.bl("strcpy_end")
-        p.mov_imm(X9, LAY_METHOD_BUF); p.add(X0, X23, X9)
+        p.add_imm(X0, X23, LAY_METHOD_BUF)
         p.adr(X1, v_post); p.mov_imm(X2, 4); p.bl("strncasecmp")
         p.cmp_imm(X0, 0); p.cset(X0, "eq")
         p.str(X0, X24, LV_FORM_POST)
@@ -2116,7 +2056,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.label(".tag_input")
         p.ldr(X0, X24, LV_HIDDEN_DEPTH)
         p.cmp_imm(X0, 0); p.bge(".done")
-        p.mov_imm(X9, LAY_TYPE_BUF); p.add(X25, X23, X9)
+        p.add_imm(X25, X23, LAY_TYPE_BUF)
         for skip_t in (v_hidden, v_checkbox, v_radio):
             p.mov(X0, X25); p.adr(X1, skip_t); p.mov_imm(X2, 6); p.bl("strncasecmp")
             p.cbz(X0, ".done")
@@ -2158,9 +2098,9 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(W2, 1); p.str(W2, X1, CMD_OFF_EXTRA)
         p.label(".inp_after_bd")
         # Label / placeholder text inside box
-        p.mov_imm(X9, LAY_VAL_BUF); p.add(X1, X23, X9); p.ldrb(W0, X1, 0); p.cbnz(W0, ".inp_lbl")
+        p.add_imm(X1, X23, LAY_VAL_BUF); p.ldrb(W0, X1, 0); p.cbnz(W0, ".inp_lbl")
         p.cbnz(X26, ".inp_def_s")
-        p.mov_imm(X9, LAY_PH_BUF); p.add(X1, X23, X9); p.ldrb(W0, X1, 0); p.cbnz(W0, ".inp_lbl")
+        p.add_imm(X1, X23, LAY_PH_BUF); p.ldrb(W0, X1, 0); p.cbnz(W0, ".inp_lbl")
         p.b(".inp_reg")
         p.label(".inp_def_s")
         p.adr(X1, s_def_search)
@@ -2205,15 +2145,15 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.orr(W0, W26, W0, "lsl", 1)
         p.str(W0, X27, INP_OFF_SUBMIT)
         # Name (default "q" if empty)
-        p.mov_imm(X9, LAY_NAME_BUF); p.add(X1, X23, X9); p.ldrb(W0, X1, 0)
+        p.add_imm(X1, X23, LAY_NAME_BUF); p.ldrb(W0, X1, 0)
         p.cbnz(W0, ".inp_nm"); p.adr(X1, s_def_q)
         p.label(".inp_nm")
         p.add_imm(X0, X27, INP_OFF_NAME); p.bl("strcpy_end")
         # Enclosing <form action="...">
-        p.add_imm(X0, X27, INP_OFF_ACTION); p.mov_imm(X9, LAY_FORM_ACTION); p.add(X1, X23, X9); p.bl("strcpy_end")
+        p.add_imm(X0, X27, INP_OFF_ACTION); p.add_imm(X1, X23, LAY_FORM_ACTION); p.bl("strcpy_end")
         # Initial value (for text inputs)
         p.cbnz(X26, ".inp_adv")
-        p.add_imm(X0, X27, INP_OFF_VAL); p.mov_imm(X9, LAY_VAL_BUF); p.add(X1, X23, X9); p.bl("strcpy_end")
+        p.add_imm(X0, X27, INP_OFF_VAL); p.add_imm(X1, X23, LAY_VAL_BUF); p.bl("strcpy_end")
         p.add_imm(X1, X27, INP_OFF_VAL); p.sub(X0, X0, X1); p.str(W0, X27, INP_OFF_VLEN)
 
         p.label(".inp_adv")
@@ -2250,13 +2190,8 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
 
         p.ldr(X25, X24, LV_DEPTH)
         p.cmp_imm(X25, 62); p.bhs(".done")
-        # Parent frame = X26, Child frame = X27
-        p.mov_imm(X9, SF_SIZE)
-        p.mul(X26, X25, X9)
+        # Parent frame = X26, Child frame = X27 (base + depth * 96)
         p.mov_imm(X10, LAY_STACK_BASE)
-        p.add(X26, X23, X10)
-        p.add(X26, X26, X25, "lsl", 6) # wait: SF_SIZE=96! Let's compute exact!
-        # Recompute cleanly: base + depth * 96
         p.mov_imm(X9, SF_SIZE)
         p.mul(X9, X25, X9)
         p.add(X26, X23, X10)
@@ -2288,13 +2223,13 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.cmp_imm(X0, 0); p.bge(".done")
 
         # Record HTML id="..." anchor in LAY_ANCHORS for #fragment navigation!
-        p.mov_imm(X9, LAY_ID_BUF); p.add(X0, X23, X9)
+        p.add_imm(X0, X23, LAY_ID_BUF)
         p.ldrb(W1, X0, 0)
         p.cbz(W1, ".after_anchor")
         p.ldr(X2, X24, LV_ANCHOR_CNT)
         p.cmp_imm(X2, CAP_ANCHORS); p.bhs(".after_anchor")
         p.add_imm(X3, X2, 1); p.str(X3, X24, LV_ANCHOR_CNT)
-        p.mov_imm(X9, LAY_ANCHORS); p.add(X3, X23, X9)
+        p.add_imm(X3, X23, LAY_ANCHORS)
         p.add(X3, X3, X2, "lsl", 5)    # anchor entry ptr (32B)
         p.ldr(X4, X24, LV_CUR_Y); p.str(X4, X3, ANC_OFF_Y)
         p.mov(X1, X0); p.mov(X0, X3); p.mov_imm(X2, 23)
@@ -2306,29 +2241,29 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(X9, LAY_TEMP_PROPS)
         p.add(X26, X23, X9)            # X26 = temp_props (RULE_SIZE=128)
         p.mov(X0, X19)
-        p.mov_imm(X9, LAY_CLASS_BUF); p.add(X1, X23, X9)
-        p.mov_imm(X9, LAY_ID_BUF);    p.add(X2, X23, X9)
+        p.add_imm(X1, X23, LAY_CLASS_BUF)
+        p.add_imm(X2, X23, LAY_ID_BUF)
         p.mov(X3, X26)
         p.bl("css_match_element")
 
         # Apply inline style="..." on top of stylesheet rules
-        p.mov_imm(X9, LAY_STYLE_BUF); p.add(X0, X23, X9)
+        p.add_imm(X0, X23, LAY_STYLE_BUF)
         p.ldrb(W1, X0, 0)
         p.cbz(W1, ".chk_bgattr")
         p.bl("strlen")
         p.mov(X1, X0)
-        p.mov_imm(X9, LAY_STYLE_BUF); p.add(X0, X23, X9)
+        p.add_imm(X0, X23, LAY_STYLE_BUF)
         p.mov(X2, X26)
         p.bl("css_apply_decl_block")
 
         # Apply legacy HTML bgcolor="..." attribute (e.g. Hacker News!)
         p.label(".chk_bgattr")
-        p.mov_imm(X9, LAY_BGATTR_BUF); p.add(X0, X23, X9)
+        p.add_imm(X0, X23, LAY_BGATTR_BUF)
         p.ldrb(W1, X0, 0)
         p.cbz(W1, ".ua_defaults")
         p.bl("strlen")
         p.mov(X1, X0)
-        p.mov_imm(X9, LAY_BGATTR_BUF); p.add(X0, X23, X9)
+        p.add_imm(X0, X23, LAY_BGATTR_BUF)
         p.bl("parse_css_color")
         p.cbz(X1, ".ua_defaults")
         p.str(W0, X26, RULE_OFF_BG)
@@ -2343,34 +2278,48 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.str(XZR, SP, 24); p.str(XZR, SP, 32); p.str(XZR, SP, 40)
         p.str(XZR, SP, 48); p.str(XZR, SP, 56)
 
+        # Table-driven UA defaults for 20 standard tags!
+        p.adr(X9, lbl_ua_tbl)
+        p.label(".uat_loop")
+        p.ldrb(W10, X9, 0); p.cbz(W10, ".ua_custom")
+        p.mov(X0, X19); p.add_imm(X1, X9, 7); p.bl("strcmp")
+        p.cbnz(X0, ".uat_next")
+        p.ldrb(W0, X9, 1); p.cbz(W0, ".uat_cw")
+        p.str(W0, X27, SF_DISP)
+        p.label(".uat_cw")
+        p.ldrb(W0, X9, 2); p.cbz(W0, ".uat_fl")
+        p.str(W0, X27, SF_CHARW)
+        p.label(".uat_fl")
+        p.ldrb(W0, X9, 3); p.cbz(W0, ".uat_mar")
+        p.ldr(W1, X27, SF_FLAGS); p.orr(W1, W1, W0); p.str(W1, X27, SF_FLAGS)
+        p.label(".uat_mar")
+        p.ldrb(W0, X9, 4); p.cbz(W0, ".uat_ind")
+        p.str(X0, SP, 24)
+        p.ldrb(W1, X9, 6); p.tbz(W1, 0, ".uat_ind")
+        p.str(W0, X27, SF_MAR_Y)
+        p.label(".uat_ind")
+        p.ldrb(W0, X9, 5); p.cbz(W0, ".uat_sp")
+        p.str(X0, SP, 48)
+        p.label(".uat_sp")
+        p.ldrb(W1, X9, 6)
+        p.tbz(W1, 1, ".uat_sp2")
+        p.ldr(W0, X27, SF_FLAGS); p.and_imm(W0, W0, ~FLG_LIST_OL & 0xFFFFFFFF); p.str(W0, X27, SF_FLAGS)
+        p.label(".uat_sp2")
+        p.tbz(W1, 2, ".apply_css")
+        p.mov_imm(X0, 1); p.str(X0, X24, LV_NEED_SPACE)
+        p.b(".apply_css")
+        p.label(".uat_next")
+        p.add(X9, X9, X10); p.add_imm(X9, X9, 8); p.b(".uat_loop")
+
+        p.label(".ua_custom")
         is_tag(t_body,       ".ua_body")
-        is_tag(t_h1,         ".ua_h1")
-        is_tag(t_h2,         ".ua_h2")
-        is_tag(t_h3,         ".ua_h3")
-        is_tag(t_h4,         ".ua_h4")
-        is_tag(t_h5,         ".ua_h4")
-        is_tag(t_h6,         ".ua_h4")
-        is_tag(t_p,          ".ua_p")
         p.mov(X0, X19); p.adr(X1, lbl_block_divs); p.bl("_in_tag_list")
         p.cbnz(X0, ".ua_div")
-        is_tag(t_dt,         ".ua_h4")
-        is_tag(t_dd,         ".ua_dd")
-        is_tag(t_ul,         ".ua_ul")
-        is_tag(t_ol,         ".ua_ol")
-        is_tag(t_li,         ".ua_li")
         is_tag(t_pre,        ".ua_pre")
         is_tag(t_code,       ".ua_code")
         is_tag(t_blockquote, ".ua_bq")
-        is_tag(t_table,      ".ua_table")
-        is_tag(t_tr,         ".ua_tr")
         is_tag(t_td,         ".ua_td")
-        is_tag(t_th,         ".ua_th")
         is_tag(t_a,          ".ua_a")
-        is_tag(t_b,          ".ua_b")
-        is_tag(t_strong,     ".ua_b")
-        is_tag(t_i,          ".ua_i")
-        is_tag(t_em,         ".ua_i")
-        is_tag(t_u,          ".ua_u")
         is_tag(t_mark,       ".ua_mark")
         p.b(".apply_css")
 
@@ -2393,65 +2342,8 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(W0, DEFAULT_LITE_FG); p.str(W0, X27, SF_COLOR)
         p.b(".apply_css")
 
-        p.label(".ua_h1")
-        p.mov_imm(W0, 1);  p.str(W0, X27, SF_DISP)
-        p.mov_imm(W0, 16); p.str(W0, X27, SF_CHARW)
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_BOLD); p.str(W0, X27, SF_FLAGS)
-        p.mov_imm(X0, 14); p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.b(".apply_css")
-
-        p.label(".ua_h2")
-        p.mov_imm(W0, 1);  p.str(W0, X27, SF_DISP)
-        p.mov_imm(W0, 12); p.str(W0, X27, SF_CHARW)
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_BOLD); p.str(W0, X27, SF_FLAGS)
-        p.mov_imm(X0, 12); p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.b(".apply_css")
-
-        p.label(".ua_h3")
-        p.mov_imm(W0, 1);  p.str(W0, X27, SF_DISP)
-        p.mov_imm(W0, 10); p.str(W0, X27, SF_CHARW)
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_BOLD); p.str(W0, X27, SF_FLAGS)
-        p.mov_imm(X0, 10); p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.b(".apply_css")
-
-        p.label(".ua_h4")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.mov_imm(W0, 8); p.str(W0, X27, SF_CHARW)
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_BOLD); p.str(W0, X27, SF_FLAGS)
-        p.mov_imm(X0, 8); p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.b(".apply_css")
-
-        p.label(".ua_p")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.mov_imm(X0, 10); p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.b(".apply_css")
-
         p.label(".ua_div")
         p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.b(".apply_css")
-
-        p.label(".ua_dd")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.mov_imm(X0, 24); p.str(X0, SP, 48)
-        p.b(".apply_css")
-
-        p.label(".ua_ul")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.ldr(W0, X27, SF_FLAGS); p.and_imm(W0, W0, ~FLG_LIST_OL & 0xFFFFFFFF); p.str(W0, X27, SF_FLAGS)
-        p.mov_imm(X0, 6);  p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.mov_imm(X0, 24); p.str(X0, SP, 48)
-        p.b(".apply_css")
-
-        p.label(".ua_ol")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_LIST_OL); p.str(W0, X27, SF_FLAGS)
-        p.mov_imm(X0, 6);  p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.mov_imm(X0, 28); p.str(X0, SP, 48)
-        p.b(".apply_css")
-
-        p.label(".ua_li")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.mov_imm(X0, 4); p.str(X0, SP, 24)
         p.b(".apply_css")
 
         p.label(".ua_pre")
@@ -2488,16 +2380,6 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(X0, 1);  p.str(X0, SP, 56)  # is_bq accent bar!
         p.b(".apply_css")
 
-        p.label(".ua_table")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.mov_imm(X0, 6); p.str(X0, SP, 24); p.str(W0, X27, SF_MAR_Y)
-        p.b(".apply_css")
-
-        p.label(".ua_tr")
-        p.mov_imm(W0, 1); p.str(W0, X27, SF_DISP)
-        p.mov_imm(X0, 2); p.str(X0, SP, 24)
-        p.b(".apply_css")
-
         p.label(".ua_td")
         # If <td bgcolor="..."> / CSS bg is set (e.g. colored header/table cell), render as padded block!
         p.ldr(W0, X26, RULE_OFF_MASK)
@@ -2511,13 +2393,8 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(X0, 1); p.str(X0, X24, LV_NEED_SPACE)
         p.b(".apply_css")
 
-        p.label(".ua_th")
-        p.mov_imm(X0, 1); p.str(X0, X24, LV_NEED_SPACE)
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_BOLD); p.str(W0, X27, SF_FLAGS)
-        p.b(".apply_css")
-
         p.label(".ua_a")
-        p.mov_imm(X9, LAY_HREF_BUF); p.add(X1, X23, X9)
+        p.add_imm(X1, X23, LAY_HREF_BUF)
         p.ldrb(W0, X1, 0)
         p.cbz(W0, ".apply_css")
         # Copy href into LAY_ACTIVE_HREF and activate link styling!
@@ -2535,18 +2412,6 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(W2, DEFAULT_DARK_LK); p.mov_imm(W3, DEFAULT_LITE_LK)
         p.cmp_imm(W1, 1100); p.csel(W2, W3, W2, "lo")
         p.str(W2, X27, SF_COLOR)
-        p.b(".apply_css")
-
-        p.label(".ua_b")
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_BOLD); p.str(W0, X27, SF_FLAGS)
-        p.b(".apply_css")
-
-        p.label(".ua_i")
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_ITALIC); p.str(W0, X27, SF_FLAGS)
-        p.b(".apply_css")
-
-        p.label(".ua_u")
-        p.ldr(W0, X27, SF_FLAGS); p.orr_imm(W0, W0, FLG_UNDERLINE); p.str(W0, X27, SF_FLAGS)
         p.b(".apply_css")
 
         p.label(".ua_mark")
@@ -3210,7 +3075,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.str(XZR, STATE, ST_IMG_POOL_POS)
         p.str(XZR, STATE, ST_INP_CNT)
         p.mov_imm(X0, -1); p.str(X0, STATE, ST_INP_FOCUS)
-        p.ldr(X0, STATE, ST_PTR_SCRATCH); p.mov_imm(X9, LAY_FORM_ACTION); p.strb_reg(WZR, X0, X9)
+        p.ldr(X0, STATE, ST_PTR_SCRATCH); p.strb(WZR, X0, LAY_FORM_ACTION)
         p.ldr(X0, STATE, ST_PTR_TITLE)
         p.strb(WZR, X0, 0)
         p.mov_imm(X0, DEFAULT_DARK_BG)

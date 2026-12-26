@@ -63,11 +63,11 @@ def emit_x11(p: Program) -> None:
     s_home_html   = p.cstr(
         "<!doctype html><html><head><title>AArch64 Machine-Code Browser Home</title>"
         "<style>"
-        "body{background-color:#0f172a;color:#e2e8f0}"
-        ".hero{background-color:#1e293b;border:2px solid #38bdf8;padding:18px;margin:12px;width:1180px}"
+        "body{background:#0f172a;color:#e2e8f0}"
+        ".hero{background:#1e293b;border:2px solid #38bdf8;padding:18px;margin:12px;width:1180px}"
         ".row{display:flex;margin:12px;width:1180px}"
-        ".col{background-color:#172554;border:1px solid #3b82f6;padding:14px;width:378px}"
-        ".js{background-color:#064e3b;border:2px solid #34d399;padding:14px;margin:12px;width:1180px}"
+        ".col{background:#172554;border:1px solid #3b82f6;padding:14px;width:378px}"
+        ".js{background:#064e3b;border:2px solid #34d399;padding:14px;margin:12px;width:1180px}"
         "h1{color:#38bdf8;font-size:32px}h2{color:#a78bfa;font-size:20px}"
         "</style></head><body>"
         "<div class='hero'>"
@@ -112,8 +112,8 @@ def emit_x11(p: Program) -> None:
     )
     s_err_html_1  = p.cstr(
         "<!doctype html><html><head><title>Connection Error</title>"
-        "<style>body{background-color:#0f172a;color:#e2e8f0}"
-        ".box{background-color:#1e293b;border:2px solid #ef4444;padding:20px;margin:24px;width:700px}"
+        "<style>body{background:#0f172a;color:#e2e8f0}"
+        ".box{background:#1e293b;border:2px solid #ef4444;padding:20px;margin:24px;width:700px}"
         "h1{color:#f87171}code{color:#38bdf8}</style></head><body><div class='box'>"
         "<h1>Failed to Load Page</h1><p>Could not fetch <code>"
     )
