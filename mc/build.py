@@ -13,6 +13,8 @@ if ROOT not in sys.path:
 from mc.arch64 import X0, X1, X2, X19, X20, X21, X22, X23, X24, STATE
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
+from mc.mod_crypto import emit_crypto
+from mc.mod_tls import emit_tls
 from mc.mod_net import emit_net
 from mc.mod_html import emit_html_css
 from mc.mod_render import emit_render
@@ -24,9 +26,12 @@ from mc.state import (
 )
 
 
-def _assemble_browser(bin_size_val: int = 0, has_tls: bool = False) -> tuple[bytes, dict, Program]:
+def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[bytes, dict, Program]:
     p = Program()
     emit_runtime(p, entry_fn="browser_main")
+    if has_tls:
+        emit_crypto(p)
+        emit_tls(p)
     emit_net(p, has_tls=has_tls)
     emit_html_css(p)
     emit_render(p, bin_size_val=bin_size_val)
@@ -187,7 +192,7 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = False) -> tuple[byt
     return elf, info, p
 
 
-def build_browser(has_tls: bool = False) -> tuple[bytes, dict, Program]:
+def build_browser(has_tls: bool = True) -> tuple[bytes, dict, Program]:
     """Two-pass build so the status bar displays the exact final ELF64 byte count."""
     elf1, info1, _ = _assemble_browser(bin_size_val=0x12345, has_tls=has_tls)
     # Use exact size from pass 1; iterate until fixed point (at most 2 passes)
@@ -219,5 +224,5 @@ def write_outputs(elf: bytes, info: dict, prog: Program, out_path: str | None = 
 
 
 if __name__ == "__main__":
-    elf, info, prog = build_browser(has_tls=False)
+    elf, info, prog = build_browser(has_tls=True)
     write_outputs(elf, info, prog)
