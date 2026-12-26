@@ -1968,6 +1968,31 @@ def emit_html_css(p: Program) -> None:
 
         # ---- Push new element frame onto style stack ----
         p.label(".push_element")
+        # HTML5 implicit sibling close: <dt>/<dd> close prior <dt>/<dd>; <li>/<p>/<tr>/<td>/<th> close same!
+        p.ldr(X25, X24, LV_DEPTH)
+        p.cmp_imm(X25, 1); p.blt(".no_autoclose")
+        p.bl("_lay_top_frame")
+        p.mov(X26, X0)                 # X26 = current top frame tag name
+        # Check if opening <dt> or <dd> while top is <dt> or <dd>
+        p.mov(X0, X19); p.adr(X1, t_dt); p.bl("strcmp"); p.cbz(X0, ".ac_dtdd")
+        p.mov(X0, X19); p.adr(X1, t_dd); p.bl("strcmp"); p.cbnz(X0, ".ac_same")
+        p.label(".ac_dtdd")
+        p.mov(X0, X26); p.adr(X1, t_dt); p.bl("strcmp"); p.cbz(X0, ".do_ac")
+        p.mov(X0, X26); p.adr(X1, t_dd); p.bl("strcmp"); p.cbz(X0, ".do_ac")
+        p.b(".no_autoclose")
+        p.label(".ac_same")
+        for st in (t_li, t_p, t_tr, t_td, t_th):
+            nxt_ac = p.fresh("ac")
+            p.mov(X0, X19); p.adr(X1, st); p.bl("strcmp"); p.cbnz(X0, nxt_ac)
+            p.mov(X0, X26); p.adr(X1, st); p.bl("strcmp"); p.cbz(X0, ".do_ac")
+            p.b(".no_autoclose")
+            p.label(nxt_ac)
+        p.b(".no_autoclose")
+        p.label(".do_ac")
+        p.mov(X0, X26)
+        p.bl("_lay_handle_close_tag")
+        p.label(".no_autoclose")
+
         p.ldr(X25, X24, LV_DEPTH)
         p.cmp_imm(X25, 62); p.bhs(".done")
         # Parent frame = X26, Child frame = X27

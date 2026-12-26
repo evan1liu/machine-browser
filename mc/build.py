@@ -10,54 +10,73 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from mc.arch64 import X0, X1, X2, X19, X20, X21, X22, X23, STATE
+from mc.arch64 import X0, X1, X2, X19, X20, X21, X22, X23, X24, STATE
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
 from mc.mod_net import emit_net
 from mc.mod_html import emit_html_css
+from mc.mod_render import emit_render
+from mc.mod_x11 import emit_x11
 from mc.state import (
     ST_LOAD_MS, ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN,
-    ST_PTR_URL, ST_PTR_SCRATCH, ST_MODE,
-    MODE_DUMP_HTTP, MODE_DUMP_LAYOUT,
+    ST_PTR_URL, ST_PTR_SCRATCH, ST_MODE, ST_DUMP_PATH,
+    MODE_X11, MODE_DUMP_HTTP, MODE_DUMP_LAYOUT, MODE_DUMP_PPM,
 )
 
 
-def build_stage3_browser() -> tuple[bytes, dict, Program]:
-    """Emit Stage 3 browser binary (ELF64 + DNS/TCP/HTTP + HTML5/CSS/Layout)."""
+def _assemble_browser(bin_size_val: int = 0, has_tls: bool = False) -> tuple[bytes, dict, Program]:
     p = Program()
     emit_runtime(p, entry_fn="browser_main")
-    emit_net(p, has_tls=False)
+    emit_net(p, has_tls=has_tls)
     emit_html_css(p)
+    emit_render(p, bin_size_val=bin_size_val)
+    emit_x11(p)
 
-    s_banner    = p.cstr("AArch64 Pure Machine-Code Web Browser v0.3 (Stage 3: HTML5 + CSS + Box Layout)\n")
-    s_usage     = p.cstr("Usage: ./browser [--dump-http | --dump-layout] <url> | --resolve <base> <href>\n")
+    s_def_url   = p.cstr("http://info.cern.ch/")
     s_flg_http  = p.cstr("--dump-http")
     s_flg_lay   = p.cstr("--dump-layout")
+    s_flg_ppm   = p.cstr("--dump-ppm")
     s_flg_res   = p.cstr("--resolve")
+    s_flg_help  = p.cstr("--help")
+    s_usage     = p.cstr(
+        "AArch64 Pure Machine-Code Web Browser (Zero libc / Zero Xlib / Raw ELF64)\n"
+        "Usage:\n"
+        "  ./browser [url]                       Open interactive raw X11 GUI window\n"
+        "  ./browser --dump-ppm <out.ppm> <url>  Render page + browser chrome to PPM\n"
+        "  ./browser --dump-layout <url>         Dump parsed HTML5/CSS layout & links\n"
+        "  ./browser --dump-http <url>           Fetch raw HTTP/1.1 body to stdout\n"
+        "  ./browser --resolve <base> <href>     Resolve relative URL\n"
+    )
     s_hdr_stat  = p.cstr("STATUS: ")
     s_hdr_url   = p.cstr(" | URL: ")
     s_hdr_ms    = p.cstr(" | MS: ")
     s_hdr_bytes = p.cstr(" | BYTES: ")
     s_nl        = p.cstr("\n")
     s_err_pfx   = p.cstr("FETCH_ERROR: ")
+    s_x11_err   = p.cstr("X11_ERROR: could not connect to DISPLAY\n")
 
     with p.func("browser_main"):
-        p.prologue([X19, X20, X21, X22, X23])
+        p.prologue([X19, X20, X21, X22, X23, X24])
         p.mov(X19, X0)                 # argc
         p.mov(X20, X1)                 # argv
+        p.mov_imm(X23, MODE_X11)       # default mode: real graphical X11 window!
+        p.adr(X22, s_def_url)          # default url
 
         p.cmp_imm(X19, 2)
-        p.bge(".has_args")
-        p.mov_imm(X0, 1); p.adr(X1, s_banner); p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.adr(X1, s_usage);  p.bl("write_cstr")
-        p.mov_imm(X0, 0); p.b(".done")
+        p.blt(".run_x11")
 
-        p.label(".has_args")
         p.ldr(X21, X20, 8)             # argv[1]
 
+        # --help
+        p.mov(X0, X21); p.adr(X1, s_flg_help); p.bl("strcmp")
+        p.cbnz(X0, ".chk_res")
+        p.mov_imm(X0, 1); p.adr(X1, s_usage); p.bl("write_cstr")
+        p.mov_imm(X0, 0); p.b(".done")
+
         # --resolve <base> <href>
+        p.label(".chk_res")
         p.mov(X0, X21); p.adr(X1, s_flg_res); p.bl("strcmp")
-        p.cbnz(X0, ".chk_flags")
+        p.cbnz(X0, ".chk_http")
         p.cmp_imm(X19, 4); p.blt(".err_exit")
         p.ldr(X0, X20, 16); p.bl("parse_url")
         p.ldr(X0, X20, 24); p.ldr(X1, STATE, ST_PTR_SCRATCH); p.bl("resolve_url")
@@ -65,31 +84,60 @@ def build_stage3_browser() -> tuple[bytes, dict, Program]:
         p.mov_imm(X0, 1); p.adr(X1, s_nl); p.bl("write_cstr")
         p.mov_imm(X0, 0); p.b(".done")
 
-        p.label(".chk_flags")
-        p.mov_imm(X23, MODE_DUMP_LAYOUT)  # default mode in Stage 3
-        p.mov(X22, X21)                   # url = argv[1]
-
+        # --dump-http <url>
+        p.label(".chk_http")
         p.mov(X0, X21); p.adr(X1, s_flg_http); p.bl("strcmp")
         p.cbnz(X0, ".chk_lay")
         p.cmp_imm(X19, 3); p.blt(".err_exit")
         p.mov_imm(X23, MODE_DUMP_HTTP)
         p.ldr(X22, X20, 16)
-        p.b(".do_fetch")
+        p.b(".run_cli")
 
+        # --dump-layout <url>
         p.label(".chk_lay")
         p.mov(X0, X21); p.adr(X1, s_flg_lay); p.bl("strcmp")
-        p.cbnz(X0, ".do_fetch")
+        p.cbnz(X0, ".chk_ppm")
         p.cmp_imm(X19, 3); p.blt(".err_exit")
         p.mov_imm(X23, MODE_DUMP_LAYOUT)
         p.ldr(X22, X20, 16)
+        p.b(".run_cli")
 
-        p.label(".do_fetch")
+        # --dump-ppm <out.ppm> <url>
+        p.label(".chk_ppm")
+        p.mov(X0, X21); p.adr(X1, s_flg_ppm); p.bl("strcmp")
+        p.cbnz(X0, ".url_for_x11")
+        p.cmp_imm(X19, 4); p.blt(".err_exit")
+        p.mov_imm(X23, MODE_DUMP_PPM)
+        p.ldr(X24, X20, 16)            # out.ppm path
+        p.str(X24, STATE, ST_DUMP_PATH)
+        p.ldr(X22, X20, 24)            # url
+        p.b(".run_cli")
+
+        # Bare URL argument -> open live X11 window on that URL!
+        p.label(".url_for_x11")
+        p.mov(X22, X21)
+
+        # ---- Interactive Raw X11 GUI Mode ----
+        p.label(".run_x11")
+        p.str(X23, STATE, ST_MODE)
+        p.bl("x11_connect_and_open")
+        p.cmp_imm(X0, 0); p.bge(".x11_ok")
+        p.mov_imm(X0, 2); p.adr(X1, s_x11_err); p.bl("write_cstr")
+        p.mov_imm(X0, 1); p.b(".done")
+
+        p.label(".x11_ok")
+        p.mov(X0, X22)
+        p.mov_imm(X1, 1)               # push initial page to history
+        p.bl("navigate_to")
+        p.bl("x11_event_loop")
+        p.mov_imm(X0, 0); p.b(".done")
+
+        # ---- Headless CLI Modes (--dump-http, --dump-layout, --dump-ppm) ----
+        p.label(".run_cli")
         p.str(X23, STATE, ST_MODE)
         p.mov(X0, X22)
         p.bl("http_fetch")
-        p.cmp_imm(X0, 0)
-        p.bge(".fetch_ok")
-
+        p.cmp_imm(X0, 0); p.bge(".fetch_ok")
         p.mov(X21, X0)
         p.mov_imm(X0, 2); p.adr(X1, s_err_pfx); p.bl("write_cstr")
         p.neg(X1, X21); p.mov_imm(X0, 2); p.bl("write_u64")
@@ -107,28 +155,49 @@ def build_stage3_browser() -> tuple[bytes, dict, Program]:
         p.mov_imm(X0, 2); p.ldr(X1, STATE, ST_HTTP_BODY_LEN); p.bl("write_u64")
         p.mov_imm(X0, 2); p.adr(X1, s_nl);        p.bl("write_cstr")
 
-        p.cmp_imm(X23, MODE_DUMP_HTTP)
-        p.bne(".do_layout")
+        p.cmp_imm(X23, MODE_DUMP_HTTP); p.bne(".cli_layout")
         p.mov_imm(X0, 1)
         p.ldr(X1, STATE, ST_HTTP_BODY_PTR)
         p.ldr(X2, STATE, ST_HTTP_BODY_LEN)
         p.bl("write_all")
         p.mov_imm(X0, 0); p.b(".done")
 
-        p.label(".do_layout")
+        p.label(".cli_layout")
         p.bl("html_parse_and_layout")
+        p.cmp_imm(X23, MODE_DUMP_PPM); p.beq(".cli_ppm")
         p.mov_imm(X0, 1)
         p.bl("dump_layout_summary")
         p.mov_imm(X0, 0); p.b(".done")
+
+        p.label(".cli_ppm")
+        p.bl("render_frame")
+        p.ldr(X0, STATE, ST_DUMP_PATH)
+        p.bl("dump_ppm")
+        p.cmp_imm(X0, 0)
+        p.cset(X0, "ne")
+        p.b(".done")
 
         p.label(".err_exit")
         p.mov_imm(X0, 2)
 
         p.label(".done")
-        p.epilogue([X19, X20, X21, X22, X23])
+        p.epilogue([X19, X20, X21, X22, X23, X24])
 
     elf, info = p.build(entry="_start", include_sections=True, include_symbols=True)
     return elf, info, p
+
+
+def build_browser(has_tls: bool = False) -> tuple[bytes, dict, Program]:
+    """Two-pass build so the status bar displays the exact final ELF64 byte count."""
+    elf1, info1, _ = _assemble_browser(bin_size_val=0x12345, has_tls=has_tls)
+    # Use exact size from pass 1; iterate until fixed point (at most 2 passes)
+    size = len(elf1)
+    for _ in range(3):
+        elf, info, prog = _assemble_browser(bin_size_val=size, has_tls=has_tls)
+        if len(elf) == size:
+            return elf, info, prog
+        size = len(elf)
+    return elf, info, prog
 
 
 def write_outputs(elf: bytes, info: dict, prog: Program, out_path: str | None = None) -> str:
@@ -150,5 +219,5 @@ def write_outputs(elf: bytes, info: dict, prog: Program, out_path: str | None = 
 
 
 if __name__ == "__main__":
-    elf, info, prog = build_stage3_browser()
+    elf, info, prog = build_browser(has_tls=False)
     write_outputs(elf, info, prog)
