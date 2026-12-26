@@ -182,7 +182,49 @@ def test_live_tls_aes128_gcm() -> None:
             os.unlink(ppm_path)
 
 
+def test_live_x11_cert_inspector() -> None:
+    import time
+    env = dict(os.environ, DISPLAY=":99", XAUTHORITY="/home/ubuntu/.Xauthority-99")
+    proc = subprocess.Popen(
+        [BROWSER, "--tls-aes", "https://en.wikipedia.org/wiki/AArch64#bodyContent"],
+        env=env,
+    )
+    try:
+        wid = None
+        for _ in range(40):
+            time.sleep(0.2)
+            r = subprocess.run(
+                ["xdotool", "search", "--name", "AArch64 Pure Machine-Code Web Browser"],
+                capture_output=True, text=True, env=env,
+            )
+            if r.stdout.strip():
+                wid = r.stdout.strip().splitlines()[-1]
+                break
+        assert wid, "Browser X11 window did not appear"
+        time.sleep(1.2)
+        # Click the green TLS security badge (162, 26) to open live X.509 Certificate Inspector
+        subprocess.check_call(["xdotool", "mousemove", "--window", wid, "162", "26"], env=env)
+        subprocess.check_call(["xdotool", "click", "1"], env=env)
+        time.sleep(0.6)
+        shot = os.path.join(ROOT, "screenshots", "stage5l_x11_cert_inspector.png")
+        subprocess.check_call(["import", "-window", wid, shot], env=env)
+        from PIL import Image
+        im = Image.open(shot).convert("RGB")
+        assert im.size == (1280, 820), f"Unexpected size: {im.size}"
+        # Verify emerald #34d399 (52, 211, 153) Certificate Inspector header pixels rendered!
+        emerald_px = sum(1 for px in im.crop((0, 60, 700, 150)).getdata() if px == (0x34, 0xD3, 0x99))
+        assert emerald_px > 500, f"Certificate Inspector emerald header not rendered (px={emerald_px})"
+        subprocess.check_call(["xdotool", "key", "q"], env=env)
+        proc.wait(timeout=5)
+        assert proc.returncode == 0, f"Unexpected exit code: {proc.returncode}"
+        print(f"  [PASS] Live X11 green TLS badge click -> Certificate Inspector verified & saved ({shot})")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
 if __name__ == "__main__":
     test_aes_gcm_kats()
     test_live_tls_aes128_gcm()
-    print("=== Stage 5L AES-128-GCM + Dual-Cipher TLS 1.3 Tests PASSED! ===")
+    test_live_x11_cert_inspector()
+    print("=== Stage 5L AES-128-GCM + Dual-Cipher TLS 1.3 + Cert Inspector Tests PASSED! ===")

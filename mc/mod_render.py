@@ -30,7 +30,7 @@ from .state import (
     ST_PTR_SCRATCH, ST_PTR_TLS, ST_PTR_DRAW_CMDS, ST_PTR_LINKS, ST_PTR_FB,
     CHROME_TOP_H, CHROME_BOT_H,
 )
-from .mod_tls import TLS_CERT_SAN, TLS_CERT_SUBJ
+from .mod_tls import TLS_CIPHER, TLS_CERT_SAN, TLS_CERT_SUBJ
 from .mod_html import (
     CMD_TEXT, CMD_FILL_RECT, CMD_BORDER_RECT, CMD_HR_LINE, CMD_IMAGE,
     CMD_OFF_TYPE, CMD_OFF_FLAGS, CMD_OFF_X, CMD_OFF_Y, CMD_OFF_W, CMD_OFF_H,
@@ -84,6 +84,7 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
     s_sb_ren   = p.cstr("ms ren")
     s_sb_http  = p.cstr("HTTP ")
     s_sb_tls   = p.cstr("TLS1.3[")
+    s_sb_tls_a = p.cstr("TLS1.3/AES[")
     s_sb_tls_e = p.cstr("] | ")
     s_sb_gzip  = p.cstr("GZIP | ")
     s_sb_sep   = p.cstr(" - ")
@@ -91,8 +92,8 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
     s_find_q1  = p.cstr('Find "')
     s_find_q2  = p.cstr('": ')
     s_find_sl  = p.cstr("/")
-    s_find_m   = p.cstr(" matches (n=next, Esc=clear)")
-    s_find_z   = p.cstr("0 matches (Esc=clear)")
+    s_find_m   = p.cstr(" hits (n=next, Esc)")
+    s_find_z   = p.cstr("0 hits (Esc)")
     s_ppm_p6   = p.cstr("P6\n")
     s_ppm_sp   = p.cstr(" ")
     s_ppm_max  = p.cstr("\n255\n")
@@ -334,6 +335,26 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
 
         p.label(".done")
         p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=48)
+
+    # ==================================================================
+    # _fb_draw_btn(x=X0, w=X1, bg=W2, bd=W3, lbl=X4, llen=X5, fg=W6)
+    # Draws a 32px-tall dark-mode toolbar button at y=10 with centered bold text!
+    # ==================================================================
+    with p.func("_fb_draw_btn"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25])
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(W21, W2); p.mov(W22, W3)
+        p.mov(X23, X4); p.mov(X24, X5); p.mov(W25, W6)
+        p.ldr(X6, STATE, ST_WIN_H)
+        p.mov(X0, X19); p.mov_imm(X1, 10); p.mov(X2, X20); p.mov_imm(X3, 32)
+        p.mov(W4, W21); p.mov_imm(X5, 0); p.bl("fb_fill_rect_clip")
+        p.ldr(X7, STATE, ST_WIN_H)
+        p.mov(X0, X19); p.mov_imm(X1, 10); p.mov(X2, X20); p.mov_imm(X3, 32)
+        p.mov(W4, W22); p.mov_imm(X5, 1); p.mov_imm(X6, 0); p.bl("fb_draw_border_clip")
+        p.sub(X0, X20, X24, "lsl", 3); p.lsr_imm(X0, X0, 1); p.add(X0, X19, X0)
+        p.mov_imm(X1, 18); p.mov(X2, X23); p.mov(X3, X24)
+        p.mov(W4, W25); p.mov_imm(X5, 8); p.mov_imm(W6, FLG_BOLD); p.mov_imm(X7, 0)
+        p.bl("fb_draw_text_clip")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25])
 
     # ==================================================================
     # render_frame()
@@ -614,20 +635,15 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.mov_imm(X0, 0); p.mov_imm(X1, CHROME_TOP_H - 1); p.mov(X2, X19); p.mov_imm(X3, 1)
         p.mov_imm(W4, COL_CHROME_LINE); p.mov_imm(X5, 0); p.mov(X6, X20); p.bl("fb_fill_rect_clip")
 
-        # Helper to draw toolbar button (x, w, bg, bd, label_str, label_len, fg)
+        # Toolbar buttons via shared _fb_draw_btn helper
         def draw_btn(bx_reg_or_imm, bw: int, bg: int, bd: int, lbl: str, llen: int, fg: int) -> None:
             if isinstance(bx_reg_or_imm, int):
-                p.mov_imm(X25, bx_reg_or_imm)
+                p.mov_imm(X0, bx_reg_or_imm)
             else:
-                p.mov(X25, bx_reg_or_imm)
-            p.mov(X0, X25); p.mov_imm(X1, 10); p.mov_imm(X2, bw); p.mov_imm(X3, 32)
-            p.mov_imm(W4, bg); p.mov_imm(X5, 0); p.mov(X6, X20); p.bl("fb_fill_rect_clip")
-            p.mov(X0, X25); p.mov_imm(X1, 10); p.mov_imm(X2, bw); p.mov_imm(X3, 32)
-            p.mov_imm(W4, bd); p.mov_imm(X5, 1); p.mov_imm(X6, 0); p.mov(X7, X20); p.bl("fb_draw_border_clip")
-            tx_off = (bw - llen * 8) // 2
-            p.add_imm(X0, X25, tx_off); p.mov_imm(X1, 18); p.adr(X2, lbl); p.mov_imm(X3, llen)
-            p.mov_imm(W4, fg); p.mov_imm(X5, 8); p.mov_imm(W6, FLG_BOLD); p.mov_imm(X7, 0)
-            p.bl("fb_draw_text_clip")
+                p.mov(X0, bx_reg_or_imm)
+            p.mov_imm(X1, bw); p.mov_imm(W2, bg); p.mov_imm(W3, bd)
+            p.adr(X4, lbl); p.mov_imm(X5, llen); p.mov_imm(W6, fg)
+            p.bl("_fb_draw_btn")
 
         draw_btn(10, 34, COL_BTN_BG, COL_BTN_BD, s_lt,  1, COL_BTN_FG)
         draw_btn(50, 34, COL_BTN_BG, COL_BTN_BD, s_gt,  1, COL_BTN_FG)
@@ -649,31 +665,23 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.mov_imm(X0, 134); p.mov_imm(X1, 10); p.mov(X2, X26); p.mov_imm(X3, 32)
         p.mov_imm(X6, 0); p.mov(X7, X20); p.bl("fb_draw_border_clip")
 
-        # Scheme badge pill inside URL bar (x=140, y=15, w=44, h=22)
+        # Scheme badge pill inside URL bar (x=140, y=15, w=44, h=22) — shared draw path!
         p.ldr(X9, STATE, ST_URL_SCHEME)
         p.cmp_imm(X9, 1); p.beq(".bdg_tls")
         p.cmp_imm(X9, 2); p.beq(".bdg_file")
-        # HTTP badge
-        p.mov_imm(X0, 140); p.mov_imm(X1, 15); p.mov_imm(X2, 44); p.mov_imm(X3, 22)
-        p.mov_imm(W4, COL_HTTP_BG); p.mov_imm(X5, 0); p.mov(X6, X20); p.bl("fb_fill_rect_clip")
-        p.mov_imm(X0, 146); p.mov_imm(X1, 18); p.adr(X2, s_http_bdg); p.mov_imm(X3, 4)
-        p.mov_imm(W4, COL_HTTP_FG); p.mov_imm(X5, 8); p.mov_imm(W6, FLG_BOLD); p.mov_imm(X7, 0)
-        p.bl("fb_draw_text_clip")
-        p.b(".draw_url_txt")
-
+        p.mov_imm(W4, COL_HTTP_BG); p.mov_imm(W25, COL_HTTP_FG)
+        p.adr(X27, s_http_bdg); p.mov_imm(X24, 4); p.mov_imm(X23, 146); p.b(".bdg_draw")
         p.label(".bdg_tls")
-        p.mov_imm(X0, 140); p.mov_imm(X1, 15); p.mov_imm(X2, 44); p.mov_imm(X3, 22)
-        p.mov_imm(W4, COL_TLS_BG); p.mov_imm(X5, 0); p.mov(X6, X20); p.bl("fb_fill_rect_clip")
-        p.mov_imm(X0, 150); p.mov_imm(X1, 18); p.adr(X2, s_tls_bdg); p.mov_imm(X3, 3)
-        p.mov_imm(W4, COL_TLS_FG); p.mov_imm(X5, 8); p.mov_imm(W6, FLG_BOLD); p.mov_imm(X7, 0)
-        p.bl("fb_draw_text_clip")
-        p.b(".draw_url_txt")
-
+        p.mov_imm(W4, COL_TLS_BG);  p.mov_imm(W25, COL_TLS_FG)
+        p.adr(X27, s_tls_bdg);  p.mov_imm(X24, 3); p.mov_imm(X23, 150); p.b(".bdg_draw")
         p.label(".bdg_file")
+        p.mov_imm(W4, COL_FILE_BG); p.mov_imm(W25, COL_FILE_FG)
+        p.adr(X27, s_file_bdg); p.mov_imm(X24, 4); p.mov_imm(X23, 146)
+        p.label(".bdg_draw")
         p.mov_imm(X0, 140); p.mov_imm(X1, 15); p.mov_imm(X2, 44); p.mov_imm(X3, 22)
-        p.mov_imm(W4, COL_FILE_BG); p.mov_imm(X5, 0); p.mov(X6, X20); p.bl("fb_fill_rect_clip")
-        p.mov_imm(X0, 146); p.mov_imm(X1, 18); p.adr(X2, s_file_bdg); p.mov_imm(X3, 4)
-        p.mov_imm(W4, COL_FILE_FG); p.mov_imm(X5, 8); p.mov_imm(W6, FLG_BOLD); p.mov_imm(X7, 0)
+        p.mov_imm(X5, 0); p.mov(X6, X20); p.bl("fb_fill_rect_clip")
+        p.mov(X0, X23); p.mov_imm(X1, 18); p.mov(X2, X27); p.mov(X3, X24)
+        p.mov(W4, W25); p.mov_imm(X5, 8); p.mov_imm(W6, FLG_BOLD); p.mov_imm(X7, 0)
         p.bl("fb_draw_text_clip")
 
         # URL string inside address bar (starts at x=194, max chars = (url_bar_w - 68)/8)
@@ -767,7 +775,10 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.cbz(W0, ".sb_chk_gz")
         p.label(".sb_emit_tls")
         p.str(X1, SP, 8)
-        p.mov(X0, X27); p.adr(X1, s_sb_tls); p.bl("strcpy_end"); p.mov(X27, X0)
+        p.ldr(W9, X10, TLS_CIPHER); p.mov_imm(W11, 0x1301)
+        p.adr(X1, s_sb_tls); p.adr(X2, s_sb_tls_a)
+        p.cmp(W9, W11); p.csel(X1, X2, X1, "eq")
+        p.mov(X0, X27); p.bl("strcpy_end"); p.mov(X27, X0)
         p.ldr(X1, SP, 8); p.bl("strcpy_end"); p.mov(X27, X0)
         p.adr(X1, s_sb_tls_e); p.bl("strcpy_end"); p.mov(X27, X0)
 

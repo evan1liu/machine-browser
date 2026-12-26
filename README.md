@@ -2,8 +2,8 @@
 
 A real, working, graphical, TLS 1.3-capable web browser constructed **completely in raw 32-bit AArch64 (ARMv8-A) binary machine code** and hand-crafted static ELF64 headers — **ZERO** C/Rust/Go/Python runtime, **ZERO** `libc`, **ZERO** `gcc`/`clang`/`ld`/`as`/`nasm`, **ZERO** OpenSSL, **ZERO** libpng/zlib, **ZERO** Xlib/GTK/SDL, and **ZERO** dynamic shared libraries.
 
-- **Binary Size:** **`65,456 bytes` (`63.9 KB`)** including full `.symtab`/`.strtab` for `objdump -d` (**`59,679 bytes` / `58.3 KB`** stripped)
-- **Machine Code:** **`12,631`** hand-encoded 32-bit ARMv8-A instructions across **`119`** functions (`50,524 B` `.text`, `9,023 B` `.rodata`)
+- **Binary Size:** **`65,496 bytes` (`63.96 KB`)** including full `.symtab`/`.strtab` for `objdump -d` (**`59,020 bytes` / `57.6 KB`** stripped)
+- **Machine Code:** **`12,393`** hand-encoded 32-bit ARMv8-A instructions across **`130`** functions (`49,572 B` `.text`, `9,308 B` `.rodata`)
 - **Dependencies:** **`0`** shared libraries (`readelf -d browser` -> no dynamic section; `ldd browser` -> not a dynamic executable; single W^X `R E` `PT_LOAD` segment)
 - **Syscalls:** 100% raw Linux AArch64 `svc #0` (`0xD4000001`) syscalls (`mmap`, `openat`, `read`, `write`, `close`, `socket`, `connect`, `sendto`, `recvfrom`, `setsockopt`, `clock_gettime`, `getrandom`, `rt_sigaction`, `exit_group`)
 
@@ -11,17 +11,17 @@ A real, working, graphical, TLS 1.3-capable web browser constructed **completely
 
 ## Visual Proof (Live Native Execution on `aarch64` Linux + Raw X11R6)
 
-| Built-in `about:home` (3-Column CSS Flexbox + Recursive JS + Live Search Form) | Live HTTPS Wikipedia AArch64 (TLS 1.3 + GZIP + Live 250×214 Wikimedia PNG) |
+| Built-in `about:home` (3-Column CSS Flexbox + Recursive JS + Live Search Form) | Live HTTPS Wikipedia AArch64 over `TLS_AES_128_GCM_SHA256` (`0x1301`) + Wikimedia PNG |
 |---|---|
-| ![about:home](screenshots/stage5j_x11_about_home_form.png) | ![Wikipedia AArch64](screenshots/stage5g_https_wiki_fixed.png) |
+| ![about:home](screenshots/stage5j_x11_about_home_form.png) | ![Wikipedia AArch64 AES-128-GCM](screenshots/stage5l_https_wiki_aes128.png) |
 
 | Live X11 Find-in-Page (`/` -> `Neon` -> `n` on Wikipedia AArch64) | Live HTTPS Hacker News (`TLS1.3` + `GZIP` + Perceptual Luma Contrast) |
 |---|---|
 | ![Find in Page](screenshots/stage5h_x11_find_neon_wiki.png) | ![Hacker News](screenshots/stage5g_https_hn_fixed.png) |
 
-| Live HTML `<form>` Typing -> Live HTTPS Wikipedia Redirect (`Unix`) | Live HTTPS CNN Lite (257 KB GZIP in ~19 ms) & HTTP POST Verification |
+| Live HTML `<form>` Typing -> Live HTTPS Wikipedia Redirect (`Unix`) | Live X11 Green `TLS` Badge -> TLS 1.3 & X.509 Certificate Inspector (`0x1301`) |
 |---|---|
-| ![Form Submitted](screenshots/stage5j_x11_form_submitted_wiki.png) | ![CNN Lite](screenshots/stage5g_https_cnn_lite.png) |
+| ![Form Submitted](screenshots/stage5j_x11_form_submitted_wiki.png) | ![TLS Cert Inspector](screenshots/stage5l_x11_cert_inspector.png) |
 
 ---
 
@@ -33,14 +33,14 @@ Measured on `badger-vm` (Linux `aarch64`, ARM Neoverse N1) against `Google Chrom
 
 | Metric / Workload | `./browser` (Raw AArch64 MC) | Headless Chromium | Ratio |
 |---|---:|---:|---:|
-| **Standalone Binary Size** | **65,456 B** (`59,679 B` stripped) | 298,978,696 B (285.1 MB) | **4,568× smaller** |
-| **Total Install Footprint** | **65,456 B** (1 file) | 429,096,960 B (409 MB) | **6,556× smaller** |
+| **Standalone Binary Size** | **65,496 B** (`59,020 B` stripped) | 298,978,696 B (285.1 MB) | **4,565× smaller** |
+| **Total Install Footprint** | **65,496 B** (1 file) | 429,096,960 B (409 MB) | **6,551× smaller** |
 | **Dynamic Shared Libraries (`ldd`)** | **0** (static zero-libc) | 87 shared libraries | **Zero deps** |
-| **Cold Start (`--version`)** | **0.66 ms** · **84 KB** RSS | 39.4 ms · 60 MB RSS | **59.8× faster · 729× less RAM** |
-| **Local HTML5+CSS+PNG+JS (1280×820)** | **6.82 ms** · **4.1 MB** RSS | 1,509.1 ms · 1,406 MB RSS | **221.3× faster · 341× less RAM** |
-| **Live HTTPS `example.com`** | **67.34 ms** · **4.0 MB** RSS | 1,452.1 ms · 1,427 MB RSS | **21.6× faster · 357× less RAM** |
-| **Live HTTPS `news.ycombinator.com`** | **269.38 ms** · **4.1 MB** RSS | 1,829.0 ms · 1,435 MB RSS | **6.8× faster · 348× less RAM** |
-| **Live HTTPS `en.wikipedia.org/wiki/AArch64`** | **356.66 ms** · **5.4 MB** RSS | 2,503.8 ms · 1,515 MB RSS | **7.0× faster · 282× less RAM** |
+| **Cold Start (`--version`)** | **0.26 ms** · **84 KB** RSS | 39.0 ms · 60 MB RSS | **150.1× faster · 729× less RAM** |
+| **Local HTML5+CSS+PNG+JS (1280×820)** | **8.70 ms** · **4.1 MB** RSS | 1,576.7 ms · 1,402 MB RSS | **181.2× faster · 340× less RAM** |
+| **Live HTTPS `example.com`** | **68.34 ms** · **4.0 MB** RSS | 1,708.3 ms · 1,422 MB RSS | **25.0× faster · 355× less RAM** |
+| **Live HTTPS `news.ycombinator.com`** | **274.26 ms** · **4.1 MB** RSS | 1,961.5 ms · 1,441 MB RSS | **7.2× faster · 349× less RAM** |
+| **Live HTTPS `en.wikipedia.org/wiki/AArch64`** | **389.79 ms** · **5.4 MB** RSS | 2,747.0 ms · 1,508 MB RSS | **7.0× faster · 281× less RAM** |
 
 Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) · [`benchmarks/results.json`](benchmarks/results.json).
 
@@ -54,9 +54,9 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
 2. **Raw Syscall Networking (`mc/mod_net.py`):**
    - IPv4 parsing, `/etc/resolv.conf` nameserver discovery, raw UDP DNS A-record query & CNAME/compression-pointer parsing (with `1.1.1.1` fallback).
    - Raw TCP `connect` with `SO_RCVTIMEO`/`SO_SNDTIMEO`, HTTP/1.1 `GET` & `POST` (`application/x-www-form-urlencoded`), `Content-Length`, `Transfer-Encoding: chunked`, `Content-Encoding: gzip` auto-decompression, up to 8 `301/302/303/307/308` redirects, `file://`, and full RFC 3986 relative/protocol-relative/root-relative URL resolution.
-3. **Pure AArch64 Cryptography & RFC 8446 TLS 1.3 + X.509 (`mc/mod_crypto.py`, `mc/mod_tls.py`):**
-   - **SHA-256** (FIPS 180-4), **HMAC-SHA256** (RFC 4231), **HKDF-Expand-Label** (RFC 8448), **X25519 Curve25519** 4-limb 64-bit Montgomery ladder (RFC 7748), **ChaCha20-Poly1305 AEAD** 3-limb 64-bit modular accumulator (RFC 8439) — all verified BIT-FOR-BIT against official NIST/IETF KAT vectors!
-   - Full **TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, `0x1303`)** client using kernel `getrandom` CSPRNG, SNI, ALPN `http/1.1`, streaming multi-record handshake reassembly, Server Finished verification, Client Finished MAC, NewSessionTicket skipping, and encrypted `close_notify`.
+3. **Pure AArch64 Cryptography & Dual-Cipher RFC 8446 §9.1 TLS 1.3 + X.509 (`mc/mod_crypto.py`, `mc/mod_tls.py`):**
+   - **SHA-256** (FIPS 180-4), **HMAC-SHA256** (RFC 4231), **HKDF-Expand-Label** (RFC 8448), **X25519 Curve25519** 4-limb 64-bit Montgomery ladder (RFC 7748), **ChaCha20-Poly1305 AEAD** 3-limb 64-bit modular accumulator (RFC 8439), and **Pure Scalar AES-128-GCM** (FIPS 197 + NIST SP 800-38D GF(2^128) GHASH) — ALL verified BIT-FOR-BIT against official NIST/IETF KAT vectors!
+   - Full **Dual-Cipher TLS 1.3** client offering both **`TLS_CHACHA20_POLY1305_SHA256` (`0x1303`)** and RFC 8446 §9.1 mandatory **`TLS_AES_128_GCM_SHA256` (`0x1301`)** (selectable via `--tls-aes`), using kernel `getrandom` CSPRNG, SNI, ALPN `http/1.1`, streaming multi-record handshake reassembly, Server Finished verification, Client Finished MAC, NewSessionTicket skipping, and encrypted `close_notify`.
    - **ASN.1 DER X.509 leaf certificate parser:** extracts Issuer CN, Subject CN, walks all SubjectAltName `dNSName` entries, performs **RFC 6125 exact & single-label wildcard hostname verification**, and computes the **exact SHA-256 certificate fingerprint** (verified BIT-FOR-BIT against `openssl s_client`)!
 4. **Pure AArch64 Compression & Inline Image Engine (`mc/mod_img.py`):**
    - Base64 decoder, full **RFC 1951 DEFLATE Inflate** (stored, fixed Huffman, dynamic Huffman + LZ77 sliding window), **RFC 1952 GZIP** (`FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`).
@@ -68,7 +68,7 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
    - `<style>` stylesheet + inline `style=""` + legacy `bgcolor` cascade, perceptual luma (`R*3+G*6+B`) contrast adaptation, box model (backgrounds, borders, padding, margins, `margin: auto` centering, `display: block/inline/none/flex`), `#fragment` anchor table (512 entries), interactive `<form>`/`<input>` widgets, word-wrapping, and link hit-testing.
 7. **Software 32bpp Rasterizer & Raw X11R6 Binary Wire Protocol GUI (`mc/mod_render.py`, `mc/mod_x11.py`, `mc/font8x16.py`):**
    - Embedded 1,520-byte 8×16 bitmap font, clipped 32bpp XRGB framebuffer rasterizer, dark-mode chrome (Back/Fwd/Reload/GO/Home, `TLS`/`HTTP`/`FILE` badge, editable URL bar, scrollbar, status bar showing verified TLS cert SAN, `GZIP`, HTTP status, binary size & ms telemetry), `--dump-ppm` output.
-   - Speaks **raw X11R6 binary wire protocol** directly over `/tmp/.X11-unix/X<N>` with `$XAUTHORITY` `MIT-MAGIC-COOKIE-1` authentication, striped `PutImage`, full mouse & keyboard event loop: clickable links, hover preview, mouse-wheel & arrow scrolling, editable URL bar (`l`), **interactive Find-in-Page (`/` + `n` with gold match highlighting)**, **interactive HTML `<form>`/`<input>` GET & POST submission**, **View-Source (`u`)**, and built-in `about:home`.
+   - Speaks **raw X11R6 binary wire protocol** directly over `/tmp/.X11-unix/X<N>` with `$XAUTHORITY` `MIT-MAGIC-COOKIE-1` authentication, striped `PutImage`, full mouse & keyboard event loop: clickable links, hover preview, mouse-wheel & arrow scrolling, editable URL bar (`l`), **clickable green `TLS` security badge / `c` key live TLS 1.3 & X.509 Certificate Inspector**, **interactive Find-in-Page (`/` + `n` with gold match highlighting)**, **interactive HTML `<form>`/`<input>` GET & POST submission**, **View-Source (`u`)**, and built-in `about:home`.
 
 ---
 
@@ -77,16 +77,16 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
 | Module | Instructions | `.text` Bytes | `.rodata` Bytes | Functions | Responsibility |
 |---|---:|---:|---:|---:|---|
 | [`mc/mod_runtime.py`](mc/mod_runtime.py) | 485 | 1,940 B | 0 B | 22 | `_start`, 28 MB `mmap` arena, strings, math, `clock_ms`, `getrandom` |
-| [`mc/mod_crypto.py`](mc/mod_crypto.py) | 1,200 | 4,800 B | 344 B | 21 | SHA-256, HMAC, HKDF, X25519, ChaCha20-Poly1305 AEAD |
-| [`mc/mod_tls.py`](mc/mod_tls.py) | 1,042 | 4,168 B | 180 B | 9 | RFC 8446 TLS 1.3 handshake/records + X.509 DER & RFC 6125 verify |
+| [`mc/mod_crypto.py`](mc/mod_crypto.py) | 1,438 | 5,752 B | 660 B | 28 | SHA-256, HMAC, HKDF, X25519, ChaCha20-Poly1305, Scalar AES-128-GCM |
+| [`mc/mod_tls.py`](mc/mod_tls.py) | 1,147 | 4,588 B | 517 B | 12 | Dual-cipher RFC 8446 TLS 1.3 (`0x1303` + `0x1301`), X.509 & Inspector |
 | [`mc/mod_net.py`](mc/mod_net.py) | 1,272 | 5,088 B | 438 B | 12 | UDP DNS, TCP, HTTP/1.1 GET/POST, chunked, gzip, redirects, URLs |
-| [`mc/mod_img.py`](mc/mod_img.py) | 1,256 | 5,024 B | 355 B | 11 | Base64, RFC 1951 Inflate, RFC 1952 GZIP, PNG, BMP, remote fetch |
+| [`mc/mod_img.py`](mc/mod_img.py) | 1,256 | 5,024 B | 358 B | 11 | Base64, RFC 1951 Inflate, RFC 1952 GZIP, PNG, BMP, remote fetch |
 | [`mc/mod_js.py`](mc/mod_js.py) | 1,272 | 5,088 B | 114 B | 11 | Recursive JS VM (call frames, loops, conditionals, DOM bindings) |
-| [`mc/mod_html.py`](mc/mod_html.py) | 3,559 | 14,236 B | 1,387 B | 19 | HTML5 tokenizer, entities, CSS cascade, flexbox, forms, layout |
-| [`mc/mod_render.py`](mc/mod_render.py) | 1,138 | 4,552 B | 1,710 B | 6 | 8×16 bitmap font, 32bpp rasterizer, chrome, Find highlight, PPM |
-| [`mc/mod_x11.py`](mc/mod_x11.py) | 1,117 | 4,468 B | 3,311 B | 7 | Raw X11R6 wire protocol GUI, forms/URL/Find/View-Source, `about:home` |
-| [`mc/build.py`](mc/build.py) (`browser_main`) | 290 | 1,160 B | 1,184 B | 1 | CLI dispatch (`--help`, `--version`, `--tls-info`, `--dump-*`, GUI) |
-| **Total (`./browser`)** | **12,631** | **50,524 B** | **9,023 B** | **119** | **`65,456 B` full ELF64 (`59,679 B` stripped, `0` dynamic libs)** |
+| [`mc/mod_html.py`](mc/mod_html.py) | 3,087 | 12,348 B | 1,375 B | 19 | Table-driven HTML5 tokenizer, entities, CSS cascade, flexbox, forms |
+| [`mc/mod_render.py`](mc/mod_render.py) | 1,077 | 4,308 B | 1,700 B | 7 | 8×16 bitmap font, 32bpp rasterizer, chrome, Find highlight, PPM |
+| [`mc/mod_x11.py`](mc/mod_x11.py) | 1,142 | 4,568 B | 3,332 B | 7 | Raw X11R6 wire protocol GUI, Cert Inspector, Find, View-Source, Home |
+| [`mc/build.py`](mc/build.py) (`browser_main`) | 217 | 868 B | 814 B | 1 | CLI dispatch (`--help`, `--version`, `--tls-aes`, `--tls-info`, `--dump-*`) |
+| **Total (`./browser`)** | **12,393** | **49,572 B** | **9,308 B** | **130** | **`65,496 B` full ELF64 (`59,020 B` stripped, `0` dynamic libs)** |
 
 ---
 
@@ -94,25 +94,26 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
 
 ```bash
 # Build standalone static ELF64 directly from raw AArch64 machine-code words (ZERO gcc/ld/as)
-python3 mc/build.py           # emits ./browser (65,456 B) + browser.manifest.txt
-python3 mc/build.py --strip   # emits ./browser.stripped (59,679 B, zero section headers)
+python3 mc/build.py           # emits ./browser (65,496 B) + browser.manifest.txt
+python3 mc/build.py --strip   # emits ./browser.stripped (59,020 B, zero section headers)
 
 # Verify strict static zero-dependency ELF64 binary & full disassembly
 readelf -h browser            # ELF64, AArch64, ET_EXEC, Entry 0x400080
 readelf -l browser            # Single R E PT_LOAD segment, ZERO PT_INTERP / PT_DYNAMIC
 readelf -d browser            # "There is no dynamic section in this file."
 ldd browser                   # "not a dynamic executable"
-objdump -d browser            # 12,631 valid ARMv8-A instructions, 0 undefined/.inst
+objdump -d browser            # 12,393 valid ARMv8-A instructions, 0 undefined/.inst
 
 # Run the browser
 ./browser                                           # Interactive raw X11 GUI (about:home)
 ./browser https://en.wikipedia.org/wiki/AArch64     # Open live HTTPS page in raw X11
-./browser --tls-info en.wikipedia.org               # Live TLS 1.3 + X.509 cert + SHA-256 fingerprint
-./browser --dump-ppm out.ppm https://news.ycombinator.com
+./browser --tls-info en.wikipedia.org               # Live TLS 1.3 ChaCha20 + X.509 + SHA-256 fp
+./browser --tls-aes --tls-info en.wikipedia.org     # Live TLS 1.3 AES-128-GCM (0x1301) + X.509
+./browser --tls-aes --dump-ppm out.ppm https://en.wikipedia.org/wiki/AArch64
 ./browser --dump-layout https://lite.cnn.com
 ./browser --dump-http https://example.com
 
-# Run the 15-suite master audit (deterministic SHA-256 + ELF64/objdump + crypto KATs + live HTTPS + X11 GUI + fuzz)
+# Run the 16-suite master audit (deterministic SHA-256 + ELF64/objdump + NIST/RFC KATs + live HTTPS + X11 GUI + fuzz)
 python3 tests/test_audit_all.py
 
 # Run head-to-head Chromium benchmarks
@@ -120,8 +121,9 @@ python3 benchmarks/benchmark.py
 ```
 
 ### Interactive Raw X11 Keyboard & Mouse Controls
-- **Left Click:** Follow blue hyperlinks, focus HTML `<input>` fields, click `Submit`, or use toolbar (`<`, `>`, `R`, URL bar, `GO`, `~` Home)
+- **Left Click:** Follow blue hyperlinks, click green **`TLS`** badge to inspect X.509 certificate, focus HTML `<input>` fields, click `Submit`, or use toolbar (`<`, `>`, `R`, URL bar, `GO`, `~` Home)
 - **Scroll:** Mouse wheel, `Up`/`Down`, `j`/`k`, `PageUp`/`PageDown`, `Space`, `Home`/`End`
+- **`c`:** Open live TLS 1.3 & X.509 Certificate Inspector (on HTTPS pages)
 - **`l`:** Focus & edit URL address bar (`Return` to navigate, `Esc` to cancel)
 - **`/` then `Return` / `n`:** Live Find-in-Page with gold substring highlighting and next-match scrolling (`Esc` clears highlight)
 - **`u`:** Toggle live raw HTML View-Source mode
@@ -143,7 +145,7 @@ ELF Header:
 
 Program Headers:
   Type   Offset    VirtAddr  FileSiz   MemSiz    Flags  Align
-  LOAD   0x000000  0x400000  0x00e91f  0x00e91f  R E    0x10000
+  LOAD   0x000000  0x400000  0x00e68c  0x00e68c  R E    0x10000
 
 There is no dynamic section in this file.
 	not a dynamic executable

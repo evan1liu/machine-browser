@@ -10,14 +10,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from mc.arch64 import X0, X1, X2, X3, X4, X6, X19, X20, X21, X22, X23, X24, W5, W6, W9, W10, WZR, STATE
+from mc.arch64 import X0, X1, X2, X3, X4, X6, X19, X20, X21, X22, X23, X24, WZR, STATE
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
 from mc.mod_crypto import emit_crypto
-from mc.mod_tls import (
-    emit_tls, TLS_CIPHER, TLS_CERT_LEN, TLS_HS_MS, TLS_CERT_ISSUER, TLS_CERT_SUBJ, TLS_CERT_SAN,
-    TLS_CERT_VERIFIED, TLS_CERT_SAN_CNT, TLS_CERT_FP,
-)
+from mc.mod_tls import emit_tls
 from mc.syscalls import SYS_close
 from mc.mod_net import emit_net
 from mc.mod_img import emit_img
@@ -27,7 +24,7 @@ from mc.mod_render import emit_render
 from mc.mod_x11 import emit_x11
 from mc.state import (
     ST_LOAD_MS, ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN,
-    ST_PTR_URL, ST_PTR_SCRATCH, ST_PTR_TLS, ST_MODE, ST_DUMP_PATH, ST_TLS_FORCE_AES,
+    ST_PTR_URL, ST_PTR_SCRATCH, ST_MODE, ST_DUMP_PATH, ST_TLS_FORCE_AES,
     MODE_X11, MODE_DUMP_HTTP, MODE_DUMP_LAYOUT, MODE_DUMP_PPM,
 )
 
@@ -68,21 +65,6 @@ def _assemble_browser(
         "  ./browser --resolve <base> <href>  Resolve relative URL\n"
         "  ./browser --version                Print version\n"
     )
-    s_ti_hdr    = p.cstr("TLS 1.3 Pure AArch64 Handshake: OK\nCipher:    ")
-    s_ti_c_ch   = p.cstr("TLS_CHACHA20_POLY1305_SHA256 (0x1303)")
-    s_ti_c_aes  = p.cstr("TLS_AES_128_GCM_SHA256 (0x1301)")
-    s_ti_kx     = p.cstr("\nKeyExch:   X25519 (Curve25519 RFC 7748)\nHost:      ")
-    s_ti_ms     = p.cstr("\nHandshake: ")
-    s_ti_ms_u   = p.cstr(" ms\nLeafCert:  ")
-    s_ti_der    = p.cstr(" bytes DER\nIssuerCN:  ")
-    s_ti_subj   = p.cstr("\nSubjCN:    ")
-    s_ti_san    = p.cstr("\nSAN DNS:   ")
-    s_ti_scnt   = p.cstr("\nSAN Count: ")
-    s_ti_ver    = p.cstr("\nHostname:  ")
-    s_ti_vok    = p.cstr("VERIFIED (RFC 6125)")
-    s_ti_vbad   = p.cstr("MISMATCH")
-    s_ti_fp     = p.cstr("\nSHA-256:   ")
-    s_hex_up    = p.cstr("0123456789ABCDEF")
     s_ti_fail   = p.cstr("TLS_HANDSHAKE_FAILED\n")
     s_hdr_stat  = p.cstr("STATUS: ")
     s_hdr_url   = p.cstr(" | URL: ")
@@ -152,48 +134,8 @@ def _assemble_browser(
         p.cmp_imm(X0, 0); p.blt(".ti_err_cl")
         p.bl("tls_close")
         p.mov(X0, X23); p.syscall(SYS_close)
-        p.ldr(X24, STATE, ST_PTR_TLS)
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_hdr);  p.bl("write_cstr")
-        p.ldr(W9, X24, TLS_CIPHER); p.mov_imm(W10, 0x1301)
-        p.adr(X2, s_ti_c_aes); p.adr(X0, s_ti_c_ch); p.cmp(W9, W10); p.csel(X1, X2, X0, "eq")
-        p.mov_imm(X0, 1); p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_kx);   p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.mov(X1, X22);       p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_ms);   p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.ldr(X1, X24, TLS_HS_MS); p.bl("write_u64")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_ms_u); p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.ldr(X1, X24, TLS_CERT_LEN); p.bl("write_u64")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_der);  p.bl("write_cstr")
-        p.mov_imm(X1, TLS_CERT_ISSUER); p.add(X1, X24, X1); p.mov_imm(X0, 1); p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_subj); p.bl("write_cstr")
-        p.mov_imm(X1, TLS_CERT_SUBJ); p.add(X1, X24, X1); p.mov_imm(X0, 1); p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_san);  p.bl("write_cstr")
-        p.mov_imm(X1, TLS_CERT_SAN); p.add(X1, X24, X1); p.mov_imm(X0, 1); p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_scnt); p.bl("write_cstr")
-        p.mov_imm(X1, TLS_CERT_SAN_CNT); p.add(X1, X24, X1); p.ldr(X1, X1, 0); p.mov_imm(X0, 1); p.bl("write_u64")
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_ver);  p.bl("write_cstr")
-        p.mov_imm(X1, TLS_CERT_VERIFIED); p.add(X1, X24, X1); p.ldr(X1, X1, 0)
-        p.adr(X2, s_ti_vok); p.adr(X0, s_ti_vbad); p.cmp_imm(X1, 0); p.csel(X1, X2, X0, "ne")
-        p.mov_imm(X0, 1); p.bl("write_cstr")
-        # Format 32-byte X.509 leaf SHA-256 fingerprint as uppercase AA:BB:... hex!
-        p.mov_imm(X0, 1); p.adr(X1, s_ti_fp);   p.bl("write_cstr")
-        p.mov_imm(X1, TLS_CERT_FP); p.add(X1, X24, X1)
-        p.ldr(X2, STATE, ST_PTR_SCRATCH)
-        p.adr(X3, s_hex_up)
-        p.mov_imm(X4, 0)
-        p.label(".fp_hex")
-        p.cmp_imm(X4, 32); p.bhs(".fp_done")
-        p.ldrb_reg(W5, X1, X4)
-        p.lsr_imm(W6, W5, 4); p.ldrb_reg(W6, X3, X6); p.strb_post(W6, X2, 1)
-        p.and_imm(W6, W5, 0xF); p.ldrb_reg(W6, X3, X6); p.strb_post(W6, X2, 1)
-        p.cmp_imm(X4, 31); p.beq(".fp_nocol")
-        p.mov_imm(W6, ord(":")); p.strb_post(W6, X2, 1)
-        p.label(".fp_nocol")
-        p.add_imm(X4, X4, 1); p.b(".fp_hex")
-        p.label(".fp_done")
-        p.strb(WZR, X2, 0)
+        p.ldr(X0, STATE, ST_PTR_SCRATCH); p.mov(X1, X22); p.bl("tls_format_info")
         p.mov_imm(X0, 1); p.ldr(X1, STATE, ST_PTR_SCRATCH); p.bl("write_cstr")
-        p.mov_imm(X0, 1); p.adr(X1, s_nl);      p.bl("write_cstr")
         p.mov_imm(X0, 0); p.b(".done")
         p.label(".ti_err_cl")
         p.mov(X0, X23); p.syscall(SYS_close)

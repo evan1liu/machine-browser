@@ -33,10 +33,10 @@ from .state import (
     INP_OFF_X, INP_OFF_Y, INP_OFF_W, INP_OFF_H, INP_OFF_VLEN, INP_OFF_SUBMIT,
     INP_OFF_NAME, INP_OFF_ACTION, INP_OFF_VAL,
     ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
-    ST_URL_SCHEME, ST_LOAD_MS, ST_DRAW_CNT, ST_POST_PTR, ST_POST_LEN,
+    ST_URL_SCHEME, ST_IS_HTTPS, ST_LOAD_MS, ST_DRAW_CNT, ST_POST_PTR, ST_POST_LEN,
     ST_X11_FD, ST_X11_RID_BASE, ST_X11_RID_MASK, ST_X11_ROOT_WIN,
     ST_X11_ROOT_VIS, ST_X11_WIN_ID, ST_X11_GC_ID, ST_X11_DEPTH, ST_X11_RUNNING,
-    ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_STATUS, ST_PTR_SCRATCH, ST_PTR_HISTORY,
+    ST_PTR_URL, ST_PTR_HOST, ST_PTR_URL_INPUT, ST_PTR_STATUS, ST_PTR_SCRATCH, ST_PTR_HISTORY,
     ST_PTR_LINKS, ST_PTR_DRAW_CMDS, ST_PTR_FB, ST_PTR_HTTP_BODY,
     CAP_HISTORY, HIST_ENTRY_SIZE, CHROME_TOP_H, CHROME_BOT_H,
 )
@@ -63,7 +63,6 @@ def emit_x11(p: Program) -> None:
     s_home_html   = p.cstr(
         "<!doctype html><html><head><title>AArch64 Machine-Code Browser Home</title>"
         "<style>"
-        "body{background:#0f172a;color:#e2e8f0}"
         ".hero{background:#1e293b;border:2px solid #38bdf8;padding:18px;margin:12px;width:1180px}"
         ".row{display:flex;margin:12px;width:1180px}"
         ".col{background:#172554;border:1px solid #3b82f6;padding:14px;width:378px}"
@@ -110,10 +109,11 @@ def emit_x11(p: Program) -> None:
         "</script></div>"
         "</body></html>"
     )
+    s_cert_hdr    = p.cstr("<style>h1{color:#34d399}</style><h1>TLS 1.3 &amp; X.509 Certificate Inspector</h1><pre>")
+    s_cert_ftr    = p.cstr("</pre><p>Press <b>r</b> to return.</p>")
     s_err_html_1  = p.cstr(
         "<!doctype html><html><head><title>Connection Error</title>"
-        "<style>body{background:#0f172a;color:#e2e8f0}"
-        ".box{background:#1e293b;border:2px solid #ef4444;padding:20px;margin:24px;width:700px}"
+        "<style>.box{background:#1e293b;border:2px solid #ef4444;padding:20px;margin:24px;width:700px}"
         "h1{color:#f87171}code{color:#38bdf8}</style></head><body><div class='box'>"
         "<h1>Failed to Load Page</h1><p>Could not fetch <code>"
     )
@@ -706,12 +706,14 @@ def emit_x11(p: Program) -> None:
         p.bl("x11_present")
         p.b(".ev_loop")
 
-        # URL bar (134 .. win_w - 112)
+        # URL bar (134 .. win_w - 112) — clicking green TLS badge (140..184) inspects X.509 cert!
         p.label(".btn_url")
         p.ldr(X23, STATE, ST_WIN_W)
         p.sub_imm(X9, X23, 112)
         p.cmp_imm(X21, 134); p.blt(".ev_loop")
         p.cmp(X21, X9); p.bgt(".btn_go")
+        p.cmp_imm(X21, 184); p.bgt(".act_focus_url")
+        p.ldr(X0, STATE, ST_IS_HTTPS); p.cbnz(X0, ".k_cert_info")
         p.label(".act_focus_url")
         p.mov_imm(X0, 1); p.str(X0, STATE, ST_URL_EDITING)
         p.ldr(X0, STATE, ST_PTR_URL_INPUT)
@@ -830,6 +832,7 @@ def emit_x11(p: Program) -> None:
         p.cmp_imm(W20, 61);  p.beq(".k_find_start")  # / -> interactive Find-in-Page!
         p.cmp_imm(W20, 57);  p.beq(".k_find_next")   # n -> next Find match!
         p.cmp_imm(W20, 30);  p.beq(".k_view_src")    # u -> toggle View-Source!
+        p.cmp_imm(W20, 54);  p.beq(".k_cert_info")   # c -> TLS 1.3 & X.509 Certificate Inspector!
         p.cmp_imm(W20, 116); p.beq(".k_down")        # Down arrow
         p.cmp_imm(W20, 44);  p.beq(".k_down")        # j
         p.cmp_imm(W20, 111); p.beq(".k_up")          # Up arrow
@@ -859,6 +862,21 @@ def emit_x11(p: Program) -> None:
         p.mov_imm(X0, -999999); p.bl("_x11_scroll_by"); p.b(".ev_loop")
         p.label(".k_end")
         p.mov_imm(X0, 999999); p.bl("_x11_scroll_by"); p.b(".ev_loop")
+
+        p.label(".k_cert_info")
+        p.ldr(X0, STATE, ST_IS_HTTPS); p.cbz(X0, ".ev_loop")
+        p.ldr(X0, STATE, ST_PTR_HTTP_BODY)
+        p.adr(X1, s_cert_hdr); p.bl("strcpy_end")
+        p.ldr(X1, STATE, ST_PTR_HOST); p.bl("tls_format_info")
+        p.adr(X1, s_cert_ftr); p.bl("strcpy_end")
+        p.ldr(X1, STATE, ST_PTR_HTTP_BODY)
+        p.sub(X0, X0, X1)
+        p.str(X1, STATE, ST_HTTP_BODY_PTR)
+        p.str(X0, STATE, ST_HTTP_BODY_LEN)
+        p.str(XZR, STATE, ST_CONTENT_TYPE)
+        p.str(XZR, STATE, ST_SCROLL_Y)
+        p.bl("html_parse_and_layout")
+        p.bl("render_frame"); p.bl("x11_present"); p.b(".ev_loop")
 
         p.label(".k_esc")
         p.ldr(X0, STATE, ST_FIND_MODE)
