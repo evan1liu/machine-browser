@@ -148,7 +148,7 @@ SF_COLOR        = 0x10  # u32
 SF_BG           = 0x14  # u32 (0xFF000000 = transparent)
 SF_CHARW        = 0x18  # u32
 SF_FLAGS        = 0x1C  # u32
-SF_DISP         = 0x20  # u32 (0=inline, 1=block, 2=none)
+SF_DISP         = 0x20  # u32 (0=inline, 1=block, 2=none, 3=flex)
 SF_LEFT_X       = 0x24  # s32
 SF_RIGHT_X      = 0x28  # s32
 SF_BOX_TOP_Y    = 0x2C  # s32
@@ -161,6 +161,9 @@ SF_ALIGN        = 0x44  # u32
 SF_LINK_ACTIVE  = 0x48  # u32
 SF_BD_W         = 0x4C  # u32
 SF_BD_COL       = 0x50  # u32
+SF_FLEX_CUR_X   = 0x54  # s32 (for display:flex parent: next child X)
+SF_FLEX_MAX_Y   = 0x58  # s32 (for display:flex parent: tallest child bottom Y)
+SF_FLEX_ROW_Y   = 0x5C  # s32 (for display:flex parent: current flex row top Y)
 
 COLOR_NONE      = 0xFF000000
 DEFAULT_DARK_BG = 0x000F172A
@@ -220,6 +223,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
     p_maxwidth   = p.cstr("max-width")
     p_bold       = p.cstr("bold")
     p_none       = p.cstr("none")
+    p_flex       = p.cstr("flex")
     p_block      = p.cstr("block")
     p_inline     = p.cstr("inline")
     p_center     = p.cstr("center")
@@ -873,8 +877,12 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.label(".do_display")
         p.cmp_imm(X25, 4); p.blo(".decl_loop")
         p.mov(X0, X24); p.adr(X1, p_none); p.mov_imm(X2, 4); p.bl("memcasecmp")
-        p.cbnz(X0, ".disp_blk")
+        p.cbnz(X0, ".disp_flex")
         p.mov_imm(W0, 2); p.b(".disp_set")
+        p.label(".disp_flex")
+        p.mov(X0, X24); p.adr(X1, p_flex); p.mov_imm(X2, 4); p.bl("memcasecmp")
+        p.cbnz(X0, ".disp_blk")
+        p.mov_imm(W0, 3); p.b(".disp_set")
         p.label(".disp_blk")
         p.cmp_imm(X25, 5); p.blo(".decl_loop")
         p.mov(X0, X24); p.adr(X1, p_block); p.mov_imm(X2, 5); p.bl("memcasecmp")
@@ -2442,6 +2450,42 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.ldr(W0, X27, SF_DISP)
         p.cbz(W0, ".chk_self_close")   # inline element: no block break!
 
+        # Check if parent frame (X27 - SF_SIZE) is a display:flex row container!
+        p.sub_imm(X15, X27, SF_SIZE)
+        p.ldr(W0, X15, SF_DISP)
+        p.cmp_imm(W0, 3); p.bne(".normal_block_pos")
+
+        # --- Direct child of display:flex parent: lay out horizontally in row! ---
+        p.ldrsw(X9, X15, SF_FLEX_CUR_X)  # candidate left X
+        p.ldrsw(X10, X15, SF_RIGHT_X)    # parent right limit
+        # Determine child width: CSS width if set, else (parent_w - 32) / 3
+        p.tst_imm(W25, CSS_M_WIDTH); p.beq(".flex_auto_w")
+        p.ldr(W12, X26, RULE_OFF_WIDTH); p.b(".flex_place")
+        p.label(".flex_auto_w")
+        p.ldrsw(X13, X15, SF_LEFT_X)
+        p.sub(X12, X10, X13); p.sub_imm(X12, X12, 32)
+        p.mov_imm(X14, 3); p.udiv(X12, X12, X14)
+        p.label(".flex_place")
+        # Wrap to next flex row if X9 + width > parent.right_x and not at left_x
+        p.add(X13, X9, X12)
+        p.cmp(X13, X10); p.ble(".flex_fits")
+        p.ldrsw(X14, X15, SF_LEFT_X)
+        p.cmp(X9, X14); p.ble(".flex_fits")
+        p.mov(X9, X14)
+        p.ldrsw(X11, X15, SF_FLEX_MAX_Y); p.add_imm(X11, X11, 14)
+        p.str(W9, X15, SF_FLEX_CUR_X)
+        p.str(W11, X15, SF_FLEX_ROW_Y)
+        p.label(".flex_fits")
+        p.add(X10, X9, X12)
+        p.ldrsw(X11, X15, SF_FLEX_ROW_Y)
+        p.str(X11, X24, LV_CUR_Y)
+        p.str(X9, X24, LV_CUR_X)
+        p.mov_imm(X0, 1); p.str(X0, X24, LV_AT_LINE_START)
+        p.str(XZR, X24, LV_LINE_H)
+        p.mov_imm(X0, -1); p.str(X0, X24, LV_LINE_CMD_IDX)
+        p.b(".box_bounds_ok")
+
+        p.label(".normal_block_pos")
         # Finish any previous line + add top margin
         p.ldr(X0, SP, 24)
         p.bl("_lay_newline")
@@ -2551,6 +2595,13 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.add(X11, X11, X13)
         p.str(X11, X24, LV_CUR_Y)
         p.str(X9, X24, LV_CUR_X)
+        # If this element itself is display:flex, initialize its flex row state!
+        p.ldr(W0, X27, SF_DISP)
+        p.cmp_imm(W0, 3); p.bne(".after_flex_init")
+        p.str(W9, X27, SF_FLEX_CUR_X)
+        p.str(W11, X27, SF_FLEX_ROW_Y)
+        p.str(W11, X27, SF_FLEX_MAX_Y)
+        p.label(".after_flex_init")
 
         # If <li>, emit bullet "* " or numbered "1. " right now!
         p.mov(X0, X19); p.adr(X1, t_li); p.bl("strcmp")
@@ -2651,6 +2702,15 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.ldr(W0, X24, SF_DISP)
         p.cbz(W0, ".pop_dec")
 
+        # If closing a display:flex container itself, jump LV_CUR_Y to SF_FLEX_MAX_Y!
+        p.cmp_imm(W0, 3); p.bne(".close_blk_nl")
+        p.ldrsw(X9, X24, SF_FLEX_MAX_Y)
+        p.ldr(X10, X21, LV_CUR_Y)
+        p.cmp(X9, X10); p.csel(X10, X9, X10, "gt")
+        p.str(X10, X21, LV_CUR_Y)
+        p.mov_imm(X0, 1); p.str(X0, X21, LV_AT_LINE_START)
+
+        p.label(".close_blk_nl")
         # Close block: finish line + add pad_y
         p.ldr(W0, X24, SF_PAD_Y)
         p.bl("_lay_newline")
@@ -2675,6 +2735,31 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.str(W11, X13, CMD_OFF_H)
 
         p.label(".add_bm")
+        # If parent frame (X24 - SF_SIZE) is display:flex, update parent flex_max_y & flex_cur_x!
+        p.cmp_imm(X22, 2); p.blt(".add_bm_norm")
+        p.sub_imm(X13, X24, SF_SIZE)
+        p.ldr(W0, X13, SF_DISP)
+        p.cmp_imm(W0, 3); p.bne(".add_bm_norm")
+        p.ldr(X9, X21, LV_CUR_Y)
+        p.ldrsw(X10, X13, SF_FLEX_MAX_Y)
+        p.cmp(X9, X10); p.csel(X10, X9, X10, "gt")
+        p.str(W10, X13, SF_FLEX_MAX_Y)
+        # Advance parent flex_cur_x past this child's outer right edge + 16px gap
+        p.ldrsw(X12, X24, SF_BG_CMD)
+        p.cmp_imm(X12, 0); p.blt(".fl_use_rx")
+        p.ldr(X14, STATE, ST_PTR_DRAW_CMDS)
+        p.add(X14, X14, X12, "lsl", 6)
+        p.ldrsw(X10, X14, CMD_OFF_X)
+        p.ldrsw(X11, X14, CMD_OFF_W)
+        p.add(X10, X10, X11); p.add_imm(X10, X10, 16)
+        p.str(W10, X13, SF_FLEX_CUR_X)
+        p.b(".pop_dec")
+        p.label(".fl_use_rx")
+        p.ldrsw(X10, X24, SF_RIGHT_X); p.add_imm(X10, X10, 20)
+        p.str(W10, X13, SF_FLEX_CUR_X)
+        p.b(".pop_dec")
+
+        p.label(".add_bm_norm")
         # Add bottom margin
         p.ldr(W0, X24, SF_MAR_Y)
         p.ldr(X9, X21, LV_CUR_Y)
@@ -2989,8 +3074,8 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.ldrb(W0, X9, 0); p.cbz(W0, ".done")
         p.mov(X0, X9); p.bl("find_anchor_y")
         p.cmp_imm(X0, 0); p.blt(".done")
-        # Clamp anchor y to [0 .. max_scroll]
-        p.sub_imm(X0, X0, 12); p.cmp_imm(X0, 0); p.csel(X0, XZR, X0, "lt")
+        # Clamp anchor y to [0 .. max_scroll] (scroll cleanly right to element top!)
+        p.cmp_imm(X0, 0); p.csel(X0, XZR, X0, "lt")
         p.ldr(X1, STATE, ST_DOC_HEIGHT)
         p.ldr(X2, STATE, ST_WIN_H)
         p.sub_imm(X2, X2, CHROME_TOP_H + CHROME_BOT_H)

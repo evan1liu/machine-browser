@@ -41,7 +41,7 @@ def _assemble_browser(bin_size_val: int = 0, has_tls: bool = True) -> tuple[byte
     emit_render(p, bin_size_val=bin_size_val)
     emit_x11(p)
 
-    s_def_url   = p.cstr("http://info.cern.ch/")
+    s_def_url   = p.cstr("about:home")
     s_flg_http  = p.cstr("--dump-http")
     s_flg_lay   = p.cstr("--dump-layout")
     s_flg_ppm   = p.cstr("--dump-ppm")

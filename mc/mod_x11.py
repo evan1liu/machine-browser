@@ -29,6 +29,7 @@ from .state import (
     ST_WIN_W, ST_WIN_H, ST_DOC_HEIGHT, ST_SCROLL_Y, ST_LINK_CNT,
     ST_HOVER_LINK, ST_URL_EDITING, ST_URL_EDIT_LEN, ST_HIST_CNT, ST_HIST_POS,
     ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
+    ST_URL_SCHEME, ST_LOAD_MS,
     ST_X11_FD, ST_X11_RID_BASE, ST_X11_RID_MASK, ST_X11_ROOT_WIN,
     ST_X11_ROOT_VIS, ST_X11_WIN_ID, ST_X11_GC_ID, ST_X11_DEPTH, ST_X11_RUNNING,
     ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_SCRATCH, ST_PTR_HISTORY,
@@ -51,7 +52,49 @@ def emit_x11(p: Program) -> None:
     s_x11_sockpfx = p.cstr("/tmp/.X11-unix/X")
     s_mit_cookie  = p.cstr("MIT-MAGIC-COOKIE-1")
     s_win_title   = p.cstr("AArch64 Pure Machine-Code Web Browser")
-    s_home_url    = p.cstr("http://info.cern.ch/")
+    s_home_url    = p.cstr("about:home")
+    s_home_html   = p.cstr(
+        "<!doctype html><html><head><title>AArch64 Machine-Code Browser Home</title>"
+        "<style>"
+        "body{background-color:#0f172a;color:#e2e8f0}"
+        ".hero{background-color:#1e293b;border:2px solid #38bdf8;padding:18px;margin:12px;width:1180px}"
+        ".row{display:flex;margin:12px;width:1180px}"
+        ".col{background-color:#172554;border:1px solid #3b82f6;padding:14px;width:378px}"
+        ".js{background-color:#064e3b;border:2px solid #34d399;padding:14px;margin:12px;width:1180px}"
+        "h1{color:#38bdf8;font-size:32px}h2{color:#a78bfa;font-size:20px}"
+        "</style></head><body>"
+        "<div class='hero'>"
+        "<h1>AArch64 Pure Machine-Code Web Browser</h1>"
+        "<p>Standalone static ELF64 built directly from raw 32-bit ARMv8-A instructions — ZERO libc, ZERO OpenSSL, ZERO libpng/zlib, ZERO Xlib/GTK/SDL!</p>"
+        "</div>"
+        "<div class='row'>"
+        "<div class='col'><h2>Live HTTPS (TLS 1.3)</h2><ul>"
+        "<li><a href='https://news.ycombinator.com'>Hacker News</a></li>"
+        "<li><a href='https://en.wikipedia.org/wiki/AArch64#bodyContent'>Wikipedia: AArch64</a></li>"
+        "<li><a href='https://lite.cnn.com'>CNN Lite News</a></li>"
+        "<li><a href='https://lobste.rs'>Lobsters Tech</a></li>"
+        "<li><a href='https://example.com'>Example Domain</a></li>"
+        "</ul></div>"
+        "<div class='col'><h2>Classic Web &amp; HTTP</h2><ul>"
+        "<li><a href='http://info.cern.ch/'>CERN First Website</a></li>"
+        "<li><a href='http://info.cern.ch/hypertext/WWW/TheProject.html'>1991 WWW Project</a></li>"
+        "<li><a href='http://example.com'>HTTP Example</a></li>"
+        "</ul></div>"
+        "<div class='col'><h2>Engine Controls</h2><ul>"
+        "<li><b>Click</b> any blue link</li>"
+        "<li><b>Arrows / Wheel</b> scroll</li>"
+        "<li><b>l</b> focus URL bar</li>"
+        "<li><b>&lt; / &gt; / R</b> history &amp; reload</li>"
+        "<li><b>q / Esc</b> exit cleanly</li>"
+        "</ul></div>"
+        "</div>"
+        "<div class='js'><h2>Live Pure AArch64 JavaScript VM</h2>"
+        "<script>"
+        "var s=0; for(var i=1;i<=64;i++){s+=i;}"
+        "document.write('<p>Pure ARMv8-A JS runtime active! Sum(1..64) = <code>'+s+'</code> | Flexbox multi-column layout + TLS 1.3 + PNG/BMP + X11 wire protocol all running natively in &lt;60 KB.</p>');"
+        "</script></div>"
+        "</body></html>"
+    )
     s_err_html_1  = p.cstr(
         "<!doctype html><html><head><title>Connection Error</title>"
         "<style>body{background-color:#0f172a;color:#e2e8f0}"
@@ -97,6 +140,23 @@ def emit_x11(p: Program) -> None:
         p.label(".do_fetch")
         p.mov_imm(X0, -1); p.str(X0, STATE, ST_HOVER_LINK)
         p.str(XZR, STATE, ST_URL_EDITING)
+
+        # Built-in `about:home` interactive start page (zero network round-trip!)
+        p.mov(X0, X21); p.adr(X1, s_home_url); p.bl("strcmp")
+        p.cbnz(X0, ".net_go")
+        p.ldr(X0, STATE, ST_PTR_URL); p.adr(X1, s_home_url); p.bl("strcpy_end")
+        p.mov_imm(X0, 2); p.str(X0, STATE, ST_URL_SCHEME)
+        p.ldr(X20, STATE, ST_PTR_HTTP_BODY)
+        p.mov(X0, X20); p.adr(X1, s_home_html); p.bl("strcpy_end")
+        p.sub(X1, X0, X20)
+        p.str(X20, STATE, ST_HTTP_BODY_PTR)
+        p.str(X1, STATE, ST_HTTP_BODY_LEN)
+        p.str(XZR, STATE, ST_CONTENT_TYPE)
+        p.mov_imm(X0, 200); p.str(X0, STATE, ST_HTTP_STATUS)
+        p.str(XZR, STATE, ST_LOAD_MS)
+        p.b(".do_layout")
+
+        p.label(".net_go")
         p.mov(X0, X21)
         p.bl("http_fetch")
         p.cmp_imm(X0, 0)
