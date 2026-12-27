@@ -10,17 +10,18 @@ Implements completely in hand-encoded 32-bit ARMv8-A machine code:
 """
 
 from __future__ import annotations
+import math
 import struct
 from .arch64 import (
     X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15,
     X16, X17, X19, X20, X21, X22, X23, X24, X25, X26, X27, STATE, SP, XZR,
-    W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15,
+    W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15, W16,
     W19, W20, W21, W22, W23, W24, W25, W26, W27, WZR,
 )
 from .program import Program
 from .syscalls import SYS_openat, SYS_read, SYS_close, AT_FDCWD, O_RDONLY
 from .state import (
-    ST_PTR_IMG_POOL, ST_IMG_POOL_POS, ST_PAGE_BG, ST_PTR_PATH,
+    ST_PTR_IMG_POOL, ST_IMG_POOL_POS, ST_IMG_FETCH_CNT, ST_PAGE_BG, ST_PTR_PATH,
     ST_URL_SCHEME, ST_URL_PORT, ST_PTR_URL, ST_PTR_HOST,
     ST_NET_FD, ST_NET_IS_TLS, ST_PTR_SCRATCH, ST_PTR_TLS,
 )
@@ -74,6 +75,28 @@ DIST_EXTRA = [
 ]
 CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
+# ITU-T T.81 Baseline JPEG constants & IMG_TMP_WORK layout (6 KB at IMG_TMP_WORK)
+JPG_ZIGZAG = [
+     0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+JPG_IDCT_T = [
+    round(2048.0 * ((1.0 / math.sqrt(2.0) if u == 0 else 1.0) / 2.0) * math.cos((2 * x + 1) * u * math.pi / 16.0))
+    for u in range(8) for x in range(8)
+]
+J_CUR, J_END, J_BB, J_BC       = 0x000, 0x008, 0x010, 0x018
+J_W, J_H, J_NCOMP, J_MAXH      = 0x020, 0x028, 0x030, 0x038
+J_MAXV, J_DRI, J_DST, J_RST    = 0x040, 0x048, 0x050, 0x058
+J_MCUW, J_MCUH                 = 0x060, 0x068
+J_COMP                         = 0x080  # 3 * 32 B: id(0),hs(4),vs(8),qt(12),dc_t(16),ac_t(20),dc_pred(24)
+J_QTAB                         = 0x100  # 4 * 64 B (u8 zigzag order)
+J_BLK                          = 0x200  # 64 * 4 B (s32 dequantized coeffs)
+J_TMP                          = 0x300  # 64 * 4 B (s32 row-IDCT scratch)
+J_MPIX                         = 0x400  # 3 * 256 B (u8 decoded MCU blocks)
+J_HTAB                         = 0x800  # 8 * 512 B (counts[16]*u16 + vals[256]*u8)
+
 
 def emit_img(p: Program) -> None:
     """Emit base64, RFC 1951 Inflate, PNG decoder, BMP decoder, and image loader."""
@@ -84,14 +107,20 @@ def emit_img(p: Program) -> None:
     lbl_dist_extra = p.rodata(bytes(DIST_EXTRA), align=1, name="inf_dist_extra")
     lbl_cl_order   = p.rodata(bytes(CL_ORDER), align=1, name="inf_cl_order")
     lbl_png_sig    = p.rodata(b"\x89PNG\r\n\x1a\n", align=8, name="png_signature")
+    lbl_jpg_zz     = p.rodata(bytes(JPG_ZIGZAG), align=8, name="jpg_zigzag")
+    lbl_jpg_idct   = p.rodata(struct.pack("<64h", *JPG_IDCT_T), align=8, name="jpg_idct_cos")
     s_data_pfx     = p.cstr("data:")
     s_b64_marker   = p.cstr(";base64,")
     s_file_pfx     = p.cstr("file://")
+    s_http_pfx     = p.cstr("http://")
+    s_https_pfx    = p.cstr("https://")
     s_png_ext      = p.cstr(".png")
     s_bmp_ext      = p.cstr(".bmp")
+    s_jpg_ext      = p.cstr(".jpg")
+    s_jpeg_ext     = p.cstr(".jpeg")
     s_http_get     = p.cstr("GET ")
     s_http_h11     = p.cstr(" HTTP/1.1\r\nHost: ")
-    s_http_imgtail = p.cstr("\r\nUser-Agent: AArch64-MachineBrowser/1.0\r\nAccept: image/png,image/bmp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    s_http_imgtail = p.cstr("\r\nUser-Agent: AArch64-MachineBrowser/1.0\r\nAccept: image/jpeg,image/png,image/bmp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
     s_te_chunk     = p.cstr("chunked")
 
     # ==================================================================
@@ -532,8 +561,8 @@ def emit_img(p: Program) -> None:
     # Allocates pixels in BUF_IMG_POOL[0..3MB] via ST_IMG_POOL_POS!
     # ==================================================================
     with p.func("decode_png"):
-        # Stack: [0]=w, [8]=h, [16]=ctype, [24]=bpp, [32]=stride, [40]=dst_px, [48]=page_bg
-        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=64)
+        # Stack: [0]=w, [8]=h, [16]=ctype, [24]=bpp, [32]=stride, [40]=dst_px, [48..56]=paeth tmp, [64]=ch_step(1 or 2)
+        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=80)
         p.mov(X19, X0)                 # cur
         p.add(X20, X0, X1)             # end
         p.cmp_imm(X1, 33); p.blo(".err")
@@ -565,8 +594,11 @@ def emit_img(p: Program) -> None:
         p.cmp_imm(X25, 13); p.blo(".err")
         p.ldr(W0, X19, 0); p.rev(W0, W0); p.str(X0, SP, 0)  # w
         p.ldr(W1, X19, 4); p.rev(W1, W1); p.str(X1, SP, 8)  # h
-        p.ldrb(W2, X19, 8)             # bit_depth (must be 8)
-        p.cmp_imm(W2, 8); p.bne(".err")
+        p.ldrb(W2, X19, 8)             # bit_depth: 8 or 16 (downshift MSB!)
+        p.mov_imm(X5, 1); p.cmp_imm(W2, 8); p.beq(".bd_ok")
+        p.mov_imm(X5, 2); p.cmp_imm(W2, 16); p.bne(".err")
+        p.label(".bd_ok")
+        p.str(X5, SP, 64)
         p.ldrb(W3, X19, 9); p.str(X3, SP, 16)               # color_type
         p.ldrb(W4, X19, 12)            # interlace (must be 0)
         p.cbnz(W4, ".err")
@@ -615,6 +647,7 @@ def emit_img(p: Program) -> None:
         p.b(".err")
 
         p.label(".got_bpp")
+        p.ldr(X5, SP, 64); p.mul(X1, X1, X5)  # 16-bit PNG doubles byte bpp for unfilter
         p.str(X1, SP, 24)              # bpp
         p.mul(X2, X19, X1); p.str(X2, SP, 32)  # stride = w * bpp
 
@@ -704,6 +737,7 @@ def emit_img(p: Program) -> None:
         p.ldr(X23, SP, 16)             # color_type
         p.ldr(W24, STATE, ST_PAGE_BG)  # bg for alpha blending
         p.mov_imm(X9, IMG_TMP_WORK + PNG_PLTE_BUF); p.add(X25, X21, X9)  # palette
+        p.ldr(X14, SP, 64)             # channel byte step (1 for 8-bit, 2 for 16-bit MSB!)
         p.mov_imm(X27, 0)              # y
 
         p.label(".cv_row")
@@ -713,13 +747,18 @@ def emit_img(p: Program) -> None:
         p.label(".cv_px")
         p.cmp(X9, X19); p.bhs(".cv_rnext")
 
-        # Decode (R=W0, G=W1, B=W2, A=W3) by color_type
+        # Decode (R=W0, G=W1, B=W2, A=W3) by color_type (step=X14 skips LSB on 16-bit PNG!)
         p.mov_imm(W3, 255)
         p.cmp_imm(X23, 2); p.bne(".ct_rgba")
-        p.ldrb_post(W0, X22, 1); p.ldrb_post(W1, X22, 1); p.ldrb_post(W2, X22, 1); p.b(".pack")
+        p.ldrb(W0, X22, 0); p.add(X22, X22, X14)
+        p.ldrb(W1, X22, 0); p.add(X22, X22, X14)
+        p.ldrb(W2, X22, 0); p.add(X22, X22, X14); p.b(".pack")
         p.label(".ct_rgba")
         p.cmp_imm(X23, 6); p.bne(".ct_pal")
-        p.ldrb_post(W0, X22, 1); p.ldrb_post(W1, X22, 1); p.ldrb_post(W2, X22, 1); p.ldrb_post(W3, X22, 1); p.b(".blend")
+        p.ldrb(W0, X22, 0); p.add(X22, X22, X14)
+        p.ldrb(W1, X22, 0); p.add(X22, X22, X14)
+        p.ldrb(W2, X22, 0); p.add(X22, X22, X14)
+        p.ldrb(W3, X22, 0); p.add(X22, X22, X14); p.b(".blend")
         p.label(".ct_pal")
         p.cmp_imm(X23, 3); p.bne(".ct_gray")
         p.ldrb_post(W4, X22, 1)
@@ -727,9 +766,9 @@ def emit_img(p: Program) -> None:
         p.add(X5, X25, X5)
         p.ldrb(W0, X5, 0); p.ldrb(W1, X5, 1); p.ldrb(W2, X5, 2); p.b(".pack")
         p.label(".ct_gray")
-        p.ldrb_post(W0, X22, 1); p.mov(W1, W0); p.mov(W2, W0)
+        p.ldrb(W0, X22, 0); p.add(X22, X22, X14); p.mov(W1, W0); p.mov(W2, W0)
         p.cmp_imm(X23, 4); p.bne(".pack")
-        p.ldrb_post(W3, X22, 1)
+        p.ldrb(W3, X22, 0); p.add(X22, X22, X14)
 
         # Alpha blend (R,G,B,A) over ST_PAGE_BG (W24): out = (c*a + bg*(255-a)) >> 8
         p.label(".blend")
@@ -758,7 +797,429 @@ def emit_img(p: Program) -> None:
         p.label(".err")
         p.mov_imm(X0, 0); p.mov_imm(X1, 0); p.mov_imm(X2, 0)
         p.label(".done")
-        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=64)
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=80)
+
+    # ==================================================================
+    # Pure AArch64 Baseline DCT JPEG Decoder (ITU-T T.81 SOF0/SOF1, ZERO libjpeg!)
+    # ==================================================================
+    # _jpg_bits(work=X0, nbits=X1) -> X0: nbits MSB-first with 0xFF 0x00 unstuffing
+    with p.func("_jpg_bits"):
+        p.cbz(X1, ".zero")
+        p.ldr(X2, X0, J_BB); p.ldr(X3, X0, J_BC)
+        p.ldr(X4, X0, J_CUR); p.ldr(X5, X0, J_END)
+        p.label(".fill")
+        p.cmp(X3, X1); p.bhs(".have")
+        p.mov_imm(W6, 0)
+        p.cmp(X4, X5); p.bhs(".push")
+        p.ldrb_post(W6, X4, 1)
+        p.cmp_imm(W6, 0xFF); p.bne(".push")
+        p.cmp(X4, X5); p.bhs(".push")
+        p.ldrb(W7, X4, 0)
+        p.cbnz(W7, ".marker")
+        p.add_imm(X4, X4, 1); p.b(".push")  # consume stuffed 0x00!
+        p.label(".marker")
+        p.sub_imm(X4, X4, 1); p.mov_imm(W6, 0)  # leave marker unread; pad 0
+        p.label(".push")
+        p.orr(X2, X6, X2, "lsl", 8)
+        p.add_imm(X3, X3, 8); p.b(".fill")
+        p.label(".have")
+        p.sub(X3, X3, X1)
+        p.lsr(X6, X2, X3)
+        p.mov_imm(X7, 1); p.lsl(X7, X7, X1); p.sub_imm(X7, X7, 1)
+        p.and_(X6, X6, X7)
+        p.str(X2, X0, J_BB); p.str(X3, X0, J_BC); p.str(X4, X0, J_CUR)
+        p.mov(X0, X6); p.ret()
+        p.label(".zero")
+        p.mov_imm(X0, 0); p.ret()
+
+    # _jpg_huff(work=X0, tbl=X1) -> X0: symbol (0..255) or -1
+    with p.func("_jpg_huff"):
+        p.prologue([X19, X20, X21, X22, X23, X24])
+        p.mov(X19, X0); p.mov(X20, X1)
+        p.mov_imm(X21, 0); p.mov_imm(X22, 0); p.mov_imm(X23, 0); p.mov_imm(X24, 0)
+        p.label(".loop")
+        p.mov(X0, X19); p.mov_imm(X1, 1); p.bl("_jpg_bits")
+        p.orr(X21, X0, X21, "lsl", 1)
+        p.ldrh_reg(W2, X20, X24, scaled=True)
+        p.add(X3, X22, X2)
+        p.cmp(X21, X3); p.bge(".next")
+        p.sub(X4, X21, X22); p.add(X4, X4, X23)
+        p.add_imm(X5, X20, 32); p.ldrb_reg(W0, X5, X4)
+        p.b(".done")
+        p.label(".next")
+        p.add(X23, X23, X2); p.add(X22, X22, X2); p.lsl_imm(X22, X22, 1)
+        p.add_imm(X24, X24, 1); p.cmp_imm(X24, 16); p.blo(".loop")
+        p.mov_imm(X0, -1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24])
+
+    # _jpg_dec_blk(work=X0, comp=X1, out64=X2) -> X0: 0 ok, -1 err
+    with p.func("_jpg_dec_blk"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27])
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2)
+        p.add_imm(X22, X19, J_BLK)     # s32 blk[64]
+        p.mov(X0, X22); p.mov_imm(X1, 0); p.mov_imm(X2, 256); p.bl("memset")
+        # qtab = work + J_QTAB + comp.qt * 64
+        p.ldr(W0, X20, 12); p.add_imm(X23, X19, J_QTAB); p.add(X23, X23, X0, "lsl", 6)
+        # DC symbol from dc_tbl = work + J_HTAB + dc_t * 512
+        p.ldr(W1, X20, 16); p.add_imm(X2, X19, J_HTAB); p.add(X1, X2, X1, "lsl", 9)
+        p.mov(X0, X19); p.bl("_jpg_huff")
+        p.cmp_imm(X0, 0); p.blt(".err"); p.cmp_imm(X0, 15); p.bhi(".err")
+        p.mov(X24, X0)
+        p.mov_imm(X0, 0); p.cbz(X24, ".dc_ext")
+        p.mov(X0, X19); p.mov(X1, X24); p.bl("_jpg_bits")
+        p.sub_imm(X1, X24, 1); p.mov_imm(X2, 1); p.lsl(X2, X2, X1)  # 1 << (s-1)
+        p.cmp(X0, X2); p.bge(".dc_ext")
+        p.mov_imm(X2, 1); p.lsl(X2, X2, X24); p.sub_imm(X2, X2, 1); p.sub(X0, X0, X2)
+        p.label(".dc_ext")
+        p.ldrsw(X1, X20, 24); p.add(X1, X1, X0); p.str(W1, X20, 24)
+        p.ldrb(W2, X23, 0); p.mul(W1, W1, W2); p.str(W1, X22, 0)
+
+        # AC loop k = 1..63 using ac_tbl = work + J_HTAB + (4 + ac_t) * 512
+        p.ldr(W1, X20, 20); p.add_imm(X1, X1, 4)
+        p.add_imm(X25, X19, J_HTAB); p.add(X25, X25, X1, "lsl", 9)
+        p.mov_imm(X26, 1)
+        p.label(".ac_loop")
+        p.cmp_imm(X26, 64); p.bhs(".do_idct")
+        p.mov(X0, X19); p.mov(X1, X25); p.bl("_jpg_huff")
+        p.cmp_imm(X0, 0); p.blt(".err")
+        p.cbz(X0, ".do_idct")          # EOB!
+        p.lsr_imm(X27, X0, 4)          # run
+        p.and_imm(X24, X0, 0xF)        # size
+        p.cbnz(X24, ".ac_val")
+        p.cmp_imm(X27, 15); p.bne(".do_idct")
+        p.add_imm(X26, X26, 16); p.b(".ac_loop")
+        p.label(".ac_val")
+        p.add(X26, X26, X27)
+        p.cmp_imm(X26, 64); p.bhs(".do_idct")
+        p.mov(X0, X19); p.mov(X1, X24); p.bl("_jpg_bits")
+        p.sub_imm(X1, X24, 1); p.mov_imm(X2, 1); p.lsl(X2, X2, X1)
+        p.cmp(X0, X2); p.bge(".ac_st")
+        p.mov_imm(X2, 1); p.lsl(X2, X2, X24); p.sub_imm(X2, X2, 1); p.sub(X0, X0, X2)
+        p.label(".ac_st")
+        p.ldrb_reg(W2, X23, X26); p.mul(W0, W0, W2)
+        p.adr(X3, lbl_jpg_zz); p.ldrb_reg(W4, X3, X26)
+        p.str_reg(W0, X22, X4, scaled=True)
+        p.add_imm(X26, X26, 1); p.b(".ac_loop")
+
+        # 2-Pass Separable Exact Integer 8x8 IDCT (64-bit accumulators -> zero overflow!)
+        p.label(".do_idct")
+        p.add_imm(X23, X19, J_TMP)     # s32 tmp[64]
+        p.adr(X24, lbl_jpg_idct)       # s16 T[8][8]
+        # Pass 1: rows y=0..7, x=0..7 -> tmp[y*8+x] = (sum_u blk[y*8+u]*T[u*8+x] + 512) >> 10
+        p.mov_imm(X9, 0)
+        p.label(".p1_y")
+        p.mov_imm(X10, 0)
+        p.label(".p1_x")
+        p.mov_imm(X11, 0); p.mov_imm(X12, 0)  # sum, u
+        p.label(".p1_u")
+        p.add(X0, X12, X9, "lsl", 3); p.add(X0, X22, X0, "lsl", 2); p.ldrsw(X1, X0, 0)
+        p.add(X0, X10, X12, "lsl", 3); p.add(X0, X24, X0, "lsl", 1); p.ldrsh(X2, X0, 0)
+        p.madd(X11, X1, X2, X11)
+        p.add_imm(X12, X12, 1); p.cmp_imm(X12, 8); p.blo(".p1_u")
+        p.add_imm(X11, X11, 512); p.asr_imm(X11, X11, 10)
+        p.add(X0, X10, X9, "lsl", 3); p.str_reg(W11, X23, X0, scaled=True)
+        p.add_imm(X10, X10, 1); p.cmp_imm(X10, 8); p.blo(".p1_x")
+        p.add_imm(X9, X9, 1); p.cmp_imm(X9, 8); p.blo(".p1_y")
+
+        # Pass 2: cols y=0..7, x=0..7 -> out[y*8+x] = clamp(((sum_v tmp[v*8+x]*T[v*8+y] + 2048) >> 12) + 128)
+        p.mov_imm(X9, 0)
+        p.label(".p2_y")
+        p.mov_imm(X10, 0)
+        p.label(".p2_x")
+        p.mov_imm(X11, 0); p.mov_imm(X12, 0)  # sum, v
+        p.label(".p2_v")
+        p.add(X0, X10, X12, "lsl", 3); p.add(X0, X23, X0, "lsl", 2); p.ldrsw(X1, X0, 0)
+        p.add(X0, X9, X12, "lsl", 3); p.add(X0, X24, X0, "lsl", 1); p.ldrsh(X2, X0, 0)
+        p.madd(X11, X1, X2, X11)
+        p.add_imm(X12, X12, 1); p.cmp_imm(X12, 8); p.blo(".p2_v")
+        p.add_imm(X11, X11, 2048); p.asr_imm(X11, X11, 12); p.add_imm(X11, X11, 128)
+        p.cmp_imm(X11, 0); p.csel(X11, XZR, X11, "lt")
+        p.mov_imm(X0, 255); p.cmp(X11, X0); p.csel(X11, X0, X11, "gt")
+        p.add(X0, X10, X9, "lsl", 3); p.strb_reg(W11, X21, X0)
+        p.add_imm(X10, X10, 1); p.cmp_imm(X10, 8); p.blo(".p2_x")
+        p.add_imm(X9, X9, 1); p.cmp_imm(X9, 8); p.blo(".p2_y")
+
+        p.mov_imm(X0, 0); p.b(".done")
+        p.label(".err")
+        p.mov_imm(X0, -1)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27])
+
+    # ==================================================================
+    # decode_jpeg(src=X0, src_len=X1) -> X0: ptr to 32bpp pixels (0 on err), X1: w, X2: h
+    # Supports Baseline/Sequential SOF0/SOF1, Grayscale/4:4:4/4:2:2/4:2:0, DRI restarts!
+    # ==================================================================
+    with p.func("decode_jpeg"):
+        p.prologue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=48)
+        p.mov(X19, X0); p.add(X20, X0, X1)
+        p.cmp_imm(X1, 16); p.blo(".err")
+        p.ldrb(W0, X19, 0); p.cmp_imm(W0, 0xFF); p.bne(".err")
+        p.ldrb(W0, X19, 1); p.cmp_imm(W0, 0xD8); p.bne(".err")
+        p.add_imm(X19, X19, 2)
+
+        p.ldr(X27, STATE, ST_PTR_IMG_POOL)
+        p.mov_imm(X9, IMG_TMP_WORK); p.add(X27, X27, X9)
+        p.mov(X0, X27); p.mov_imm(X1, 0); p.mov_imm(X2, 0x1800); p.bl("memset")
+        p.str(X20, X27, J_END)
+
+        # ---- Parse JPEG Markers until SOS (0xDA) ----
+        p.label(".mk_loop")
+        p.add_imm(X0, X19, 2); p.cmp(X0, X20); p.bhi(".err")
+        p.ldrb_post(W0, X19, 1); p.cmp_imm(W0, 0xFF); p.bne(".err")
+        p.label(".mk_ff")
+        p.cmp(X19, X20); p.bhs(".err")
+        p.ldrb_post(W21, X19, 1); p.cmp_imm(W21, 0xFF); p.beq(".mk_ff")
+        p.cbz(W21, ".mk_loop"); p.cmp_imm(W21, 0xD9); p.beq(".err")
+        p.cmp_imm(W21, 0xD8); p.beq(".mk_loop")
+        p.sub_imm(W0, W21, 0xD0); p.cmp_imm(W0, 7); p.bls(".mk_loop")
+        # Read 2-byte big-endian segment length
+        p.add_imm(X0, X19, 2); p.cmp(X0, X20); p.bhi(".err")
+        p.ldrb(W0, X19, 0); p.ldrb(W1, X19, 1); p.orr(W22, W1, W0, "lsl", 8)
+        p.cmp_imm(W22, 2); p.blo(".err")
+        p.add(X23, X19, X22); p.cmp(X23, X20); p.bhi(".err")  # seg_end
+        p.add_imm(X24, X19, 2)         # seg_data
+
+        # DQT (0xDB)
+        p.cmp_imm(W21, 0xDB); p.bne(".mk_sof")
+        p.label(".dqt_l")
+        p.cmp(X24, X23); p.bhs(".mk_next")
+        p.ldrb_post(W0, X24, 1)
+        p.lsr_imm(W1, W0, 4); p.cbz(W1, ".dqt8")
+        p.add_imm(X24, X24, 128); p.b(".dqt_l")  # skip 16-bit DQT
+        p.label(".dqt8")
+        p.add_imm(X2, X24, 64); p.cmp(X2, X23); p.bhi(".err")
+        p.and_imm(X0, X0, 3); p.add_imm(X1, X27, J_QTAB); p.add(X0, X1, X0, "lsl", 6)
+        p.mov(X1, X24); p.mov_imm(X2, 64); p.bl("memcpy")
+        p.add_imm(X24, X24, 64); p.b(".dqt_l")
+
+        # SOF0 (0xC0) or SOF1 (0xC1)
+        p.label(".mk_sof")
+        p.cmp_imm(W21, 0xC2); p.beq(".err")  # Progressive JPEG not supported -> clean fallback
+        p.cmp_imm(W21, 0xC0); p.beq(".do_sof")
+        p.cmp_imm(W21, 0xC1); p.bne(".mk_dht")
+        p.label(".do_sof")
+        p.add_imm(X0, X24, 6); p.cmp(X0, X23); p.bhi(".err")
+        p.ldrb(W0, X24, 0); p.cmp_imm(W0, 8); p.bne(".err")
+        p.ldrb(W0, X24, 1); p.ldrb(W1, X24, 2); p.orr(W2, W1, W0, "lsl", 8); p.str(X2, X27, J_H)
+        p.ldrb(W0, X24, 3); p.ldrb(W1, X24, 4); p.orr(W3, W1, W0, "lsl", 8); p.str(X3, X27, J_W)
+        p.ldrb(W4, X24, 5); p.str(X4, X27, J_NCOMP)
+        p.cmp_imm(X3, 1); p.blo(".err"); p.cmp_imm(X3, 1024); p.bhi(".err")
+        p.cmp_imm(X2, 1); p.blo(".err"); p.cmp_imm(X2, 1024); p.bhi(".err")
+        p.cmp_imm(X4, 1); p.beq(".sof_nc_ok"); p.cmp_imm(X4, 3); p.bne(".err")
+        p.label(".sof_nc_ok")
+        p.add_imm(X24, X24, 6)
+        p.mov_imm(X5, 1); p.mov_imm(X6, 1)  # max_h, max_v
+        p.mov_imm(X7, 0)
+        p.label(".sof_c")
+        p.cmp(X7, X4); p.bhs(".sof_end")
+        p.add_imm(X0, X24, 3); p.cmp(X0, X23); p.bhi(".err")
+        p.add_imm(X8, X27, J_COMP); p.add(X8, X8, X7, "lsl", 5)
+        p.ldrb(W0, X24, 0); p.str(W0, X8, 0)           # id
+        p.ldrb(W1, X24, 1)
+        p.lsr_imm(W2, W1, 4); p.and_imm(W3, W1, 0xF)   # hs, vs
+        p.cmp_imm(W2, 1); p.blo(".err"); p.cmp_imm(W2, 2); p.bhi(".err")
+        p.cmp_imm(W3, 1); p.blo(".err"); p.cmp_imm(W3, 2); p.bhi(".err")
+        p.str(W2, X8, 4); p.str(W3, X8, 8)
+        p.cmp(X2, X5); p.csel(X5, X2, X5, "hi")
+        p.cmp(X3, X6); p.csel(X6, X3, X6, "hi")
+        p.ldrb(W0, X24, 2); p.and_imm(W0, W0, 3); p.str(W0, X8, 12)  # qt
+        p.add_imm(X24, X24, 3); p.add_imm(X7, X7, 1); p.b(".sof_c")
+        p.label(".sof_end")
+        p.str(X5, X27, J_MAXH); p.str(X6, X27, J_MAXV)
+        p.lsl_imm(X5, X5, 3); p.str(X5, X27, J_MCUW)
+        p.lsl_imm(X6, X6, 3); p.str(X6, X27, J_MCUH)
+        p.b(".mk_next")
+
+        # DHT (0xC4)
+        p.label(".mk_dht")
+        p.cmp_imm(W21, 0xC4); p.bne(".mk_dri")
+        p.label(".dht_l")
+        p.add_imm(X0, X24, 17); p.cmp(X0, X23); p.bhi(".mk_next")
+        p.ldrb_post(W0, X24, 1)
+        p.lsr_imm(W1, W0, 4); p.and_imm(W1, W1, 1)     # tc (0=DC, 1=AC)
+        p.and_imm(W2, W0, 3)                           # th (0..3)
+        p.orr(W1, W2, W1, "lsl", 2)                    # idx 0..7
+        p.add_imm(X25, X27, J_HTAB); p.add(X25, X25, X1, "lsl", 9)
+        p.mov_imm(X26, 0); p.mov_imm(X9, 0)            # total, i
+        p.label(".dht_cnt")
+        p.ldrb_post(W0, X24, 1)
+        p.strh_reg(W0, X25, X9, scaled=True)
+        p.add(X26, X26, X0)
+        p.add_imm(X9, X9, 1); p.cmp_imm(X9, 16); p.blo(".dht_cnt")
+        p.cmp_imm(X26, 256); p.bhi(".err")
+        p.add(X0, X24, X26); p.cmp(X0, X23); p.bhi(".err")
+        p.add_imm(X0, X25, 32); p.mov(X1, X24); p.mov(X2, X26); p.bl("memcpy")
+        p.add(X24, X24, X26); p.b(".dht_l")
+
+        # DRI (0xDD)
+        p.label(".mk_dri")
+        p.cmp_imm(W21, 0xDD); p.bne(".mk_sos")
+        p.add_imm(X0, X24, 2); p.cmp(X0, X23); p.bhi(".err")
+        p.ldrb(W0, X24, 0); p.ldrb(W1, X24, 1); p.orr(W0, W1, W0, "lsl", 8)
+        p.str(X0, X27, J_DRI)
+        p.b(".mk_next")
+
+        # SOS (0xDA)
+        p.label(".mk_sos")
+        p.cmp_imm(W21, 0xDA); p.bne(".mk_next")
+        p.ldr(X4, X27, J_NCOMP); p.cbz(X4, ".err")
+        p.ldrb_post(W5, X24, 1); p.cmp(X5, X4); p.bne(".err")
+        p.mov_imm(X6, 0)
+        p.label(".sos_c")
+        p.cmp(X6, X5); p.bhs(".sos_go")
+        p.add_imm(X0, X24, 2); p.cmp(X0, X23); p.bhi(".err")
+        p.ldrb_post(W0, X24, 1); p.ldrb_post(W1, X24, 1)
+        p.mov_imm(X7, 0)
+        p.label(".sos_m")
+        p.cmp(X7, X4); p.bhs(".sos_n")
+        p.add_imm(X8, X27, J_COMP); p.add(X8, X8, X7, "lsl", 5)
+        p.ldr(W2, X8, 0); p.cmp(W2, W0); p.bne(".sos_m2")
+        p.lsr_imm(W3, W1, 4); p.and_imm(W3, W3, 3); p.str(W3, X8, 16)
+        p.and_imm(W3, W1, 3); p.str(W3, X8, 20); p.b(".sos_n")
+        p.label(".sos_m2")
+        p.add_imm(X7, X7, 1); p.b(".sos_m")
+        p.label(".sos_n")
+        p.add_imm(X6, X6, 1); p.b(".sos_c")
+
+        p.label(".mk_next")
+        p.mov(X19, X23); p.b(".mk_loop")
+
+        # ---- Entropy Decode & Rasterize MCUs ----
+        p.label(".sos_go")
+        p.str(X23, X27, J_CUR)
+        p.ldr(X19, X27, J_W); p.ldr(X20, X27, J_H)
+        p.mul(X2, X19, X20); p.lsl_imm(X2, X2, 2)
+        p.ldr(X3, STATE, ST_IMG_POOL_POS); p.add(X4, X3, X2)
+        p.mov_imm(X5, CAP_IMG_PIXELS); p.cmp(X4, X5); p.bhi(".err")
+        p.str(X4, STATE, ST_IMG_POOL_POS)
+        p.ldr(X6, STATE, ST_PTR_IMG_POOL); p.add(X6, X6, X3); p.str(X6, X27, J_DST)
+        p.ldr(X0, X27, J_DRI); p.str(X0, X27, J_RST)
+
+        p.mov_imm(X21, 0)              # my = 0..h-1 step mcu_h
+        p.label(".mcu_y")
+        p.cmp(X21, X20); p.bhs(".ok")
+        p.mov_imm(X22, 0)              # mx = 0..w-1 step mcu_w
+        p.label(".mcu_x")
+        p.cmp(X22, X19); p.bhs(".mcu_yn")
+
+        # Handle DRI restart marker if J_DRI > 0 and J_RST == 0
+        p.ldr(X0, X27, J_DRI); p.cbz(X0, ".mcu_dec")
+        p.ldr(X1, X27, J_RST); p.cbnz(X1, ".mcu_dr")
+        p.str(X0, X27, J_RST)
+        p.str(XZR, X27, J_BB); p.str(XZR, X27, J_BC)
+        p.add_imm(X2, X27, J_COMP)
+        p.str(WZR, X2, 24); p.str(WZR, X2, 56); p.str(WZR, X2, 88)
+        p.ldr(X2, X27, J_CUR); p.ldr(X3, X27, J_END)
+        p.label(".rst_sk")
+        p.cmp(X2, X3); p.bhs(".rst_st")
+        p.ldrb(W4, X2, 0); p.cmp_imm(W4, 0xFF); p.bne(".rst_st")
+        p.add_imm(X2, X2, 1); p.cmp(X2, X3); p.bhs(".rst_st")
+        p.ldrb(W4, X2, 0); p.cmp_imm(W4, 0xFF); p.beq(".rst_sk")
+        p.sub_imm(W4, W4, 0xD0); p.cmp_imm(W4, 7); p.bhi(".rst_bk")
+        p.add_imm(X2, X2, 1); p.b(".rst_st")
+        p.label(".rst_bk")
+        p.sub_imm(X2, X2, 1)
+        p.label(".rst_st")
+        p.str(X2, X27, J_CUR)
+        p.label(".mcu_dr")
+        p.ldr(X1, X27, J_RST); p.sub_imm(X1, X1, 1); p.str(X1, X27, J_RST)
+
+        # Decode all blocks in current MCU
+        p.label(".mcu_dec")
+        p.mov_imm(X23, 0)              # c = 0..ncomp-1
+        p.label(".c_loop")
+        p.ldr(X0, X27, J_NCOMP); p.cmp(X23, X0); p.bhs(".mcu_emit")
+        p.add_imm(X24, X27, J_COMP); p.add(X24, X24, X23, "lsl", 5)
+        p.ldr(W25, X24, 4); p.ldr(W26, X24, 8)  # hs, vs
+        p.mul(X9, X25, X26)            # total blocks for comp c (1..4)
+        p.str(X9, SP, 0)
+        p.mov_imm(X9, 0)               # blk idx 0..hs*vs-1
+        p.label(".b_loop")
+        p.ldr(X10, SP, 0); p.cmp(X9, X10); p.bhs(".c_next")
+        p.str(X9, SP, 8)
+        p.add_imm(X2, X27, J_MPIX); p.add(X2, X2, X23, "lsl", 8); p.add(X2, X2, X9, "lsl", 6)
+        p.mov(X0, X27); p.mov(X1, X24); p.bl("_jpg_dec_blk")
+        p.ldr(X9, SP, 8)
+        p.add_imm(X9, X9, 1); p.b(".b_loop")
+        p.label(".c_next")
+        p.add_imm(X23, X23, 1); p.b(".c_loop")
+
+        # Rasterize MCU (py=0..mcu_h-1, px=0..mcu_w-1) into 32bpp XRGB at J_DST!
+        p.label(".mcu_emit")
+        p.ldr(X23, X27, J_DST)
+        p.ldr(X24, X27, J_MCUH); p.ldr(X25, X27, J_MCUW)
+        p.ldr(X26, X27, J_NCOMP)
+        p.mov_imm(X9, 0)               # py
+        p.label(".py_l")
+        p.cmp(X9, X24); p.bhs(".mcu_xn")
+        p.add(X10, X21, X9); p.cmp(X10, X20); p.bhs(".mcu_xn")
+        p.mul(X11, X10, X19); p.add(X11, X23, X11, "lsl", 2)  # dst row base
+        p.mov_imm(X12, 0)              # px
+        p.label(".px_l")
+        p.cmp(X12, X25); p.bhs(".py_n")
+        p.add(X13, X22, X12); p.cmp(X13, X19); p.bhs(".py_n")
+
+        # Helper inline sample for comp c in {0,1,2}:
+        def sample_comp(c_idx: int, out_w):
+            # comp ptr = X27 + J_COMP + c*32; sx = px>>1 if hs < max_h else px; sy = py>>1 if vs < max_v else py
+            p.ldr(W0, X27, J_COMP + c_idx * 32 + 4)  # hs
+            p.ldr(W1, X27, J_COMP + c_idx * 32 + 8)  # vs
+            p.ldr(W2, X27, J_MAXH); p.lsr_imm(X3, X12, 1); p.cmp(W0, W2); p.csel(X3, X3, X12, "lo")  # sx
+            p.ldr(W2, X27, J_MAXV); p.lsr_imm(X4, X9, 1);  p.cmp(W1, W2); p.csel(X4, X4, X9, "lo")   # sy
+            p.lsr_imm(X5, X3, 3); p.lsr_imm(X6, X4, 3)  # bx, by
+            p.madd(X5, X6, X0, X5)                      # blk = by*hs + bx
+            p.and_imm(X3, X3, 7); p.and_imm(X4, X4, 7)
+            p.orr(X3, X3, X4, "lsl", 3)                 # (sy&7)*8 + (sx&7)
+            p.add(X5, X3, X5, "lsl", 6)                 # blk*64 + off
+            p.add_imm(X6, X27, J_MPIX + c_idx * 256)
+            p.ldrb_reg(out_w, X6, X5)
+
+        sample_comp(0, W14)            # W14 = Y
+        p.cmp_imm(X26, 1); p.bne(".do_ycc")
+        p.mov(W0, W14); p.mov(W1, W14); p.mov(W2, W14); p.b(".px_pack")
+
+        p.label(".do_ycc")
+        sample_comp(1, W15); p.sub_imm(X15, X15, 128)  # Cb - 128
+        p.str(X15, SP, 16)
+        sample_comp(2, W16); p.sub_imm(X16, X16, 128)  # Cr - 128
+        p.ldr(X15, SP, 16)
+        # R = clamp(Y + ((91881*Cr + 32768) >> 16))
+        p.mov_imm(X0, 91881); p.mul(X0, X0, X16); p.add_imm(X0, X0, 32768)
+        p.asr_imm(X0, X0, 16); p.add(X0, X14, X0)
+        p.cmp_imm(X0, 0); p.csel(X0, XZR, X0, "lt")
+        p.mov_imm(X7, 255); p.cmp(X0, X7); p.csel(X0, X7, X0, "gt")
+        # G = clamp(Y - ((22554*Cb + 46802*Cr + 32768) >> 16))
+        p.mov_imm(X1, 22554); p.mul(X1, X1, X15)
+        p.mov_imm(X2, 46802); p.madd(X1, X2, X16, X1); p.add_imm(X1, X1, 32768)
+        p.asr_imm(X1, X1, 16); p.sub(X1, X14, X1)
+        p.cmp_imm(X1, 0); p.csel(X1, XZR, X1, "lt")
+        p.cmp(X1, X7); p.csel(X1, X7, X1, "gt")
+        # B = clamp(Y + ((116130*Cb + 32768) >> 16))
+        p.mov_imm(X2, 116130); p.mul(X2, X2, X15); p.add_imm(X2, X2, 32768)
+        p.asr_imm(X2, X2, 16); p.add(X2, X14, X2)
+        p.cmp_imm(X2, 0); p.csel(X2, XZR, X2, "lt")
+        p.cmp(X2, X7); p.csel(X2, X7, X2, "gt")
+
+        p.label(".px_pack")
+        p.lsl_imm(W0, W0, 16); p.orr(W0, W0, W1, "lsl", 8); p.orr(W0, W0, W2)
+        p.str_reg(W0, X11, X13, scaled=True)
+        p.add_imm(X12, X12, 1); p.b(".px_l")
+
+        p.label(".py_n")
+        p.add_imm(X9, X9, 1); p.b(".py_l")
+
+        p.label(".mcu_xn")
+        p.ldr(X0, X27, J_MCUW); p.add(X22, X22, X0); p.b(".mcu_x")
+        p.label(".mcu_yn")
+        p.ldr(X0, X27, J_MCUH); p.add(X21, X21, X0); p.b(".mcu_y")
+
+        p.label(".ok")
+        p.ldr(X0, X27, J_DST); p.mov(X1, X19); p.mov(X2, X20); p.b(".done")
+        p.label(".err")
+        p.mov_imm(X0, 0); p.mov_imm(X1, 0); p.mov_imm(X2, 0)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=48)
 
     # ==================================================================
     # decode_bmp(src=X0, src_len=X1) -> X0: ptr to 32bpp pixels (0 on err), X1: w, X2: h
@@ -1024,6 +1485,12 @@ def emit_img(p: Program) -> None:
         p.strb(WZR, X4, 0)
         p.mov(X19, X22)
 
+        # Check `http://` or `https://` directly (works even from file:// or about:home!)
+        p.mov(X0, X19); p.adr(X1, s_http_pfx); p.mov_imm(X2, 7); p.bl("strncasecmp")
+        p.cbz(X0, ".try_remote_img")
+        p.mov(X0, X19); p.adr(X1, s_https_pfx); p.mov_imm(X2, 8); p.bl("strncasecmp")
+        p.cbz(X0, ".try_remote_img")
+
         # Check `file://`
         p.mov(X0, X19); p.adr(X1, s_file_pfx); p.mov_imm(X2, 7); p.bl("strncasecmp")
         p.cbnz(X0, ".chk_rel_file")
@@ -1055,25 +1522,26 @@ def emit_img(p: Program) -> None:
         p.mov(X19, X22)
         p.b(".open_local")
 
-        # 3. Live remote http:// or https:// PNG/BMP image fetch!
+        # 3. Live remote http:// or https:// JPEG/PNG/BMP image fetch (capped at 8/page for speed!)
         p.label(".try_remote_img")
-        # Guard pixel pool usage (< 2 MB used so pages with many images stay fast!)
+        p.ldr(X0, STATE, ST_IMG_FETCH_CNT)
+        p.cmp_imm(X0, 8); p.bhs(".err")
         p.ldr(X0, STATE, ST_IMG_POOL_POS)
         p.mov_imm(X1, 0x180000); p.cmp(X0, X1); p.bhs(".err")
-        # Only fetch URLs whose path contains `.png` or `.bmp` (skip .svg/.jpg/.gif/trackers!)
+        # Fetch URLs whose path contains .png, .bmp, .jpg, or .jpeg (skip .svg/.gif/trackers)
         p.mov(X22, X19)
         p.label(".ext_scan")
         p.ldrb(W0, X22, 0); p.cbz(W0, ".err")
         p.cmp_imm(W0, ord("?")); p.beq(".err")
         p.cmp_imm(W0, ord(".")); p.bne(".ext_adv")
-        p.mov(X0, X22); p.adr(X1, s_png_ext); p.mov_imm(X2, 4); p.bl("memcasecmp")
-        p.cbz(X0, ".ext_ok")
-        p.mov(X0, X22); p.adr(X1, s_bmp_ext); p.mov_imm(X2, 4); p.bl("memcasecmp")
-        p.cbz(X0, ".ext_ok")
+        for ext_lbl, ext_n in ((s_png_ext, 4), (s_bmp_ext, 4), (s_jpg_ext, 4), (s_jpeg_ext, 5)):
+            p.mov(X0, X22); p.adr(X1, ext_lbl); p.mov_imm(X2, ext_n); p.bl("memcasecmp")
+            p.cbz(X0, ".ext_ok")
         p.label(".ext_adv")
         p.add_imm(X22, X22, 1); p.b(".ext_scan")
 
         p.label(".ext_ok")
+        p.ldr(X0, STATE, ST_IMG_FETCH_CNT); p.add_imm(X0, X0, 1); p.str(X0, STATE, ST_IMG_FETCH_CNT)
         # Resolve relative/protocol-relative URL against current page into IMG_TMP_FILE + 0x7E000
         p.mov_imm(X9, 0x7E000); p.add(X1, X21, X9)
         p.mov(X0, X19); p.bl("resolve_url")
@@ -1097,12 +1565,16 @@ def emit_img(p: Program) -> None:
         p.label(".rd_done")
         p.mov(X0, X19); p.syscall(SYS_close)
 
-        # Auto-detect PNG vs BMP magic bytes
+        # Auto-detect PNG, JPEG (0xFF 0xD8), or BMP magic bytes
         p.label(".detect_fmt")
         p.cmp_imm(X22, 16); p.blo(".err")
         p.ldrb(W0, X21, 0)
-        p.cmp_imm(W0, 0x89); p.bne(".try_bmp")
+        p.cmp_imm(W0, 0x89); p.bne(".try_jpg")
         p.mov(X0, X21); p.mov(X1, X22); p.bl("decode_png")
+        p.b(".done")
+        p.label(".try_jpg")
+        p.cmp_imm(W0, 0xFF); p.bne(".try_bmp")
+        p.mov(X0, X21); p.mov(X1, X22); p.bl("decode_jpeg")
         p.b(".done")
         p.label(".try_bmp")
         p.cmp_imm(W0, ord("B")); p.bne(".err")

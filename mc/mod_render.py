@@ -697,7 +697,13 @@ def emit_render(p: Program, bin_size_val: int = 0) -> None:
         p.mov(X27, X0)                 # url_len
         p.sub_imm(X9, X26, 72)
         p.lsr_imm(X9, X9, 3)           # max visible chars
-        p.cmp(X27, X9); p.csel(X27, X9, X27, "hi")
+        p.cmp(X27, X9); p.bls(".url_draw")
+        # When editing long URLs, scroll to show the typed tail & caret '_'!
+        p.ldr(X10, STATE, ST_URL_EDITING); p.cbz(X10, ".url_trunc")
+        p.sub(X10, X27, X9); p.add(X25, X25, X10)
+        p.label(".url_trunc")
+        p.mov(X27, X9)
+        p.label(".url_draw")
         p.mov_imm(X0, 194); p.mov_imm(X1, 18); p.mov(X2, X25); p.mov(X3, X27)
         p.mov_imm(W4, COL_BTN_FG); p.mov_imm(X5, 8); p.mov_imm(W6, 0); p.mov_imm(X7, 0)
         p.bl("fb_draw_text_clip")

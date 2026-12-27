@@ -22,7 +22,7 @@ from .syscalls import (
 from .state import (
     ST_PTR_URL, ST_PTR_HOST, ST_PTR_PATH, ST_PTR_SCRATCH,
     ST_PTR_HTTP_RAW, ST_PTR_HTTP_BODY, ST_LOAD_MS,
-    ST_URL_SCHEME, ST_URL_PORT, ST_URL_IP, ST_DNS_IP,
+    ST_URL_SCHEME, ST_URL_PORT, ST_URL_IP, ST_DNS_IP, ST_DNS_CACHE_IP,
     ST_HTTP_STATUS, ST_HTTP_RAW_LEN, ST_HTTP_BODY_LEN, ST_HTTP_BODY_PTR,
     ST_HTTP_CHUNKED, ST_HTTP_CLEN, ST_HTTP_GZIP, ST_HTTP_WIRE_LEN, ST_REDIRECT_CNT,
     ST_NET_FD, ST_NET_IS_TLS, ST_IS_HTTPS, ST_CONTENT_TYPE,
@@ -483,6 +483,14 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.b(".done")
 
         p.label(".do_dns")
+        # Single-entry DNS host cache at BUF_HOST + 512 (avoids repeated UDP lookups per page!)
+        p.ldr(X0, STATE, ST_DNS_CACHE_IP); p.cbz(X0, ".dns_miss")
+        p.ldr(X1, STATE, ST_PTR_HOST); p.add_imm(X1, X1, 512)
+        p.mov(X0, X19); p.bl("strcmp")
+        p.cbnz(X0, ".dns_miss")
+        p.ldr(X0, STATE, ST_DNS_CACHE_IP); p.b(".done")
+
+        p.label(".dns_miss")
         # Ensure ST_DNS_IP is populated
         p.ldr(X1, STATE, ST_DNS_IP)
         p.cbnz(X1, ".have_ns")
@@ -491,12 +499,22 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.label(".have_ns")
         p.mov(X0, X19)
         p.bl("_dns_query_server")
-        p.cbnz(X0, ".done")
+        p.cbnz(X0, ".dns_store")
 
         # Fallback retry with 1.1.1.1
         p.mov(X0, X19)
         p.mov_imm(W1, 0x01010101)
         p.bl("_dns_query_server")
+        p.cbz(X0, ".done")
+
+        p.label(".dns_store")
+        p.str(X0, STATE, ST_DNS_CACHE_IP)
+        p.mov(X2, X0)
+        p.ldr(X0, STATE, ST_PTR_HOST); p.add_imm(X0, X0, 512)
+        p.mov(X1, X19)
+        p.sub_imm(SP, SP, 16); p.str(X2, SP, 0)
+        p.bl("strcpy_end")
+        p.ldr(X0, SP, 0); p.add_imm(SP, SP, 16)
 
         p.label(".done")
         p.epilogue([X19])

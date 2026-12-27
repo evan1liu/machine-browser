@@ -17,7 +17,7 @@ from .program import Program
 from .state import (
     ST_WIN_W, ST_WIN_H, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
     ST_DOC_HEIGHT, ST_SCROLL_Y, ST_DRAW_CNT, ST_TEXT_POOL_POS,
-    ST_LINK_CNT, ST_CSS_RULE_CNT, ST_TITLE_LEN, ST_PAGE_BG, ST_IMG_POOL_POS,
+    ST_LINK_CNT, ST_CSS_RULE_CNT, ST_TITLE_LEN, ST_PAGE_BG, ST_IMG_POOL_POS, ST_IMG_FETCH_CNT,
     ST_INP_CNT, ST_INP_FOCUS, FORM_INP_OFF, CAP_FORM_INP,
     INP_OFF_X, INP_OFF_Y, INP_OFF_W, INP_OFF_H, INP_OFF_VLEN, INP_OFF_SUBMIT,
     INP_OFF_NAME, INP_OFF_ACTION, INP_OFF_VAL,
@@ -2031,13 +2031,13 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
             p.str(X2, X24, LV_CUR_Y)
             p.b(".done")
         p.label(".img_alt_fallback")
-        # If alt text exists, render subtle [IMG: alt] badge
+        # If alt text exists, render subtle [IMG: alt] badge with entity decoding!
         p.add_imm(X25, X23, LAY_ALT_BUF)
         p.ldrb(W0, X25, 0)
         p.cbz(W0, ".done")
         p.adr(X0, s_img_open); p.mov_imm(X1, 6); p.mov_imm(X2, 1); p.bl("_lay_emit_word")
-        p.mov(X0, X25); p.bl("strlen")
-        p.mov(X1, X0); p.mov(X0, X25); p.mov_imm(X2, 0); p.bl("_lay_emit_word")
+        p.mov(X0, X25); p.bl("strlen"); p.add(X1, X25, X0)
+        p.mov(X0, X25); p.bl("_lay_process_text")
         p.adr(X0, s_img_close); p.mov_imm(X1, 1); p.mov_imm(X2, 0); p.bl("_lay_emit_word")
         p.b(".done")
 
@@ -2750,12 +2750,18 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
 
         p.ldr(W0, X24, SF_DISP)
         p.cbnz(W0, ".pop_block")
-        # Inline table cell separator: add 10px gap after </td> / </th> when mid-line
-        p.mov(X0, X24); p.adr(X1, t_td); p.bl("strcmp"); p.cbz(X0, ".td_gap")
-        p.mov(X0, X24); p.adr(X1, t_th); p.bl("strcmp"); p.cbnz(X0, ".pop_dec")
-        p.label(".td_gap")
+        # Inline table cell separator: </th> snaps to column tab stop (+180px), </td> adds 14px gap!
+        p.mov(X0, X24); p.adr(X1, t_th); p.bl("strcmp"); p.cbz(X0, ".th_gap")
+        p.mov(X0, X24); p.adr(X1, t_td); p.bl("strcmp"); p.cbnz(X0, ".pop_dec")
         p.ldr(X0, X21, LV_AT_LINE_START); p.cbnz(X0, ".pop_dec")
-        p.ldr(X9, X21, LV_CUR_X); p.add_imm(X9, X9, 10); p.str(X9, X21, LV_CUR_X)
+        p.ldr(X9, X21, LV_CUR_X); p.add_imm(X9, X9, 14); p.str(X9, X21, LV_CUR_X)
+        p.b(".pop_dec")
+        p.label(".th_gap")
+        p.ldr(X0, X21, LV_AT_LINE_START); p.cbnz(X0, ".pop_dec")
+        p.ldr(X9, X21, LV_CUR_X); p.add_imm(X9, X9, 16)
+        p.ldrsw(X10, X24, SF_LEFT_X); p.add_imm(X10, X10, 180)
+        p.cmp(X9, X10); p.csel(X9, X10, X9, "lt")
+        p.str(X9, X21, LV_CUR_X)
         p.b(".pop_dec")
 
         p.label(".pop_block")
@@ -3073,6 +3079,7 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.str(XZR, STATE, ST_TITLE_LEN)
         p.str(XZR, STATE, ST_SCROLL_Y)
         p.str(XZR, STATE, ST_IMG_POOL_POS)
+        p.str(XZR, STATE, ST_IMG_FETCH_CNT)
         p.str(XZR, STATE, ST_INP_CNT)
         p.mov_imm(X0, -1); p.str(X0, STATE, ST_INP_FOCUS)
         p.ldr(X0, STATE, ST_PTR_SCRATCH); p.strb(WZR, X0, LAY_FORM_ACTION)

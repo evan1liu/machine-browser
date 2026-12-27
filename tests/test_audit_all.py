@@ -133,6 +133,7 @@ def run_all_test_suites() -> None:
         "tests/test_stage5_find_and_js_rec.py",
         "tests/test_stage5_forms_and_cert_fp.py",
         "tests/test_stage5_post_ddg_viewsrc.py",
+        "tests/test_stage5_jpeg_tables_ux.py",
         "tests/test_fuzz_hardening.py",
     ]
     for s in suites:

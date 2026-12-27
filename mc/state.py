@@ -136,6 +136,8 @@ ST_PTR_IMG_POOL    = 0x280
 ST_POST_PTR        = 0x288  # optional HTTP POST body ptr (0 = GET)
 ST_POST_LEN        = 0x290  # optional HTTP POST body byte length (0 = GET)
 ST_TLS_FORCE_AES   = 0x298  # 1 = offer only TLS_AES_128_GCM_SHA256 (0x1301)
+ST_IMG_FETCH_CNT   = 0x2A0  # remote images fetched on current page (capped at 8)
+ST_DNS_CACHE_IP    = 0x2A8  # cached IPv4 for last resolved host (stored at BUF_HOST+512)
 
 # Mode enum
 MODE_X11         = 0
