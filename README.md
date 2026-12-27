@@ -2,16 +2,16 @@
 
 A real, working, graphical, TLS 1.3-capable web browser constructed **completely in raw 32-bit AArch64 (ARMv8-A) binary machine code** and hand-crafted static ELF64 headers — **ZERO** C/Rust/Go/Python runtime, **ZERO** `libc`, **ZERO** `gcc`/`clang`/`ld`/`as`/`nasm`, **ZERO** OpenSSL, **ZERO** libpng/zlib, **ZERO** Xlib/GTK/SDL, and **ZERO** dynamic shared libraries.
 
-- **Linux ELF64 (`./browser`):** **`65,488 bytes` (`63.95 KB`, `< 64 KB`)**, **`14,377`** hand-encoded ARMv8-A instructions, **`0`** shared libraries, raw Linux `svc #0` + raw X11R6 wire protocol!
-- **macOS Apple Silicon Mach-O (`./browser-macos` / `MachineBrowser.app`):** **`98,608 bytes` (`96.3 KB`, 16 KB Apple Silicon page-aligned)**, **`14,633`** hand-encoded ARMv8-A instructions, raw Darwin `svc #0x80` syscalls + direct `objc_msgSend` / `CoreGraphics` native macOS `NSWindow` (`CALayer` + `CGImage` 0x2006 zero-copy blit, trackpad scroll, `Cmd+L`/`Cmd+F`/`Cmd+V`/`Cmd+Q`) — ZERO `clang`, ZERO `ld`, ZERO `Swift`, ZERO `WebKit`!
+- **Linux ELF64 (`./browser`):** **`65,496 bytes` (`63.96 KB`, `< 64 KB`)**, **`13,982`** hand-encoded ARMv8-A instructions, **`0`** shared libraries, raw Linux `svc #0` + raw X11R6 wire protocol + pure AArch64 TrueType quadratic-Bézier vector font rasterizer!
+- **macOS Apple Silicon Mach-O (`./browser-macos` / `MachineBrowser.app`):** **`98,608 bytes` (`96.3 KB`, 16 KB Apple Silicon page-aligned)**, **`14,330`** hand-encoded ARMv8-A instructions, raw Darwin `svc #0x80` syscalls + direct `objc_msgSend` / `CoreGraphics` native **2× Retina HiDPI (`2560×1640`)** macOS `NSWindow` (`CALayer` `contentsScale=2.0` + `CGImage` `0x2006` blit, trackpad scroll, `Cmd+L`/`Cmd+F`/`Cmd+V`/`Cmd+Q`) — ZERO `clang`, ZERO `ld`, ZERO `Swift`, ZERO `WebKit`, ZERO `CoreText`!
 
 ---
 
 ## Visual Proof (Live Native Execution on Apple Silicon macOS & `aarch64` Linux)
 
-| Live Modern CSS3 + Flexbox + Smooth Typography (`https://agenticaiuw.com/`, `65,488 B` ELF64) | Native Apple Silicon macOS App (`MachineBrowser.app`, Live Scrolled Card + Rounded PNG, `0ms ren`) |
+| Native 2× Retina Apple Silicon Mach-O (`MachineBrowser.app`, `98,608 B`, TrueType Vector Fonts) | Pure AArch64 Modern CSS3 + Flexbox + Vector Typography (`https://agenticaiuw.com/`, `65,496 B` ELF64) |
 |---|---|
-| ![Modern CSS3 Hero](screenshots/stage5p_club_hero.png) | ![macOS Native Club Card](screenshots/macos_native_club_hive.png) |
+| ![macOS 2x Retina Club Hero](screenshots/macos_retina_club_hero.png) | ![Modern CSS3 Hive Card](screenshots/stage5p_club_hive.png) |
 
 | Native Apple Silicon macOS App (`MachineBrowser.app`, Live HTTPS Wikipedia, `0ms ren`) | Live HTTPS Wikimedia Baseline 4:2:0 JPEG ARM Silicon Photo + Aligned Table (`64,256 B` ELF64) |
 |---|---|
@@ -72,8 +72,9 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
 6. **Modern CSS3 Cascade, HTML5 Tokenizer & Flexbox/Grid Layout Engine (`mc/mod_css.py`, `mc/mod_html.py`):**
    - External `<link rel="stylesheet">` fetching over TCP/TLS 1.3 & `file://`, `:root` CSS custom properties (`var(--name, fallback)`), `@layer` unwrapping, viewport-aware `@media` (`width>=`, `min-width`, `max-width`, `height<=`, rejecting `print`/`reduced`/`light`), full colors (`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`, `rgb`/`rgba`, `color-mix`, `linear-gradient`, `light-dark`, `inherit`), CSS math (`clamp`/`min`/`max`/`calc`, `px`/`em`/`rem`/`vw`/`vh`/`svh`/`ch`/`%`), compound (`.a.b`), descendant (`A B`), child (`A > B`), and attribute (`[attr=val]`) selectors with 3-tier specificity cascade.
    - Full horizontal & vertical Flexbox (`flex-direction`, `justify-content: center/space-between/end`, `align-items: center/end`, `gap`, `inline-flex`, `min-height` vertical centering), shrink-to-fit pills, CSS Grid multi-column layout, `text-align: center/right`, `text-transform: uppercase/lowercase`, `list-style: none`, WCAG `.sr-only` clipping, `position: fixed/absolute`, scaled/rounded images, `#fragment` anchors, and interactive `<form>`/`<input>`.
-7. **Proportional Sans-Serif Smooth 32bpp Rasterizer & Native GUI (`mc/mod_render.py`, `mc/mod_x11.py`, `mc/mod_macos.py`, `mc/font8x16.py`):**
-   - DEFLATE-packed proportional sans-serif 8×16 bitmap font (inflated at runtime by our own AArch64 `deflate_inflate`), bilinear smooth-step anti-aliased heading upscaling, anti-aliased rounded rectangles (`border-radius` px & `%`) and partial/rounded borders, 2× box-filtered alpha-composited rounded image blitter, and dark-mode browser chrome.
+7. **Pure AArch64 TrueType Quadratic-Bézier Vector Font Engine, 32bpp Rasterizer & Native GUI (`mc/mod_render.py`, `mc/mod_x11.py`, `mc/mod_macos.py`, `mc/font8x16.py`):**
+   - Planar DEFLATE-packed TrueType quadratic-Bézier vector outlines (95 ASCII glyphs, 64 EM units, ~2.5 KB) inflated once at runtime by our own AArch64 `deflate_inflate`, rasterized on demand with an integer 4×4 supersampled non-zero winding scanline rasterizer, exact 2D subpixel Minkowski bold, 14° vector italic slant, continuous CSS `font-size` scaling, and a 256-slot direct-mapped arena glyph cache — **ZERO FreeType, ZERO CoreText, ZERO HarfBuzz!**
+   - Native **2× Apple Silicon Retina HiDPI** rendering on macOS (`CALayer.contentsScale = 2.0`, 2560×1640 physical framebuffer), anti-aliased rounded rectangles (`border-radius` px & `%`) and partial/rounded borders, 2× box-filtered alpha-composited rounded image blitter, and dark-mode browser chrome.
    - Speaks **raw X11R6 binary wire protocol** directly over `/tmp/.X11-unix/X<N>` with `$XAUTHORITY` `MIT-MAGIC-COOKIE-1` authentication, striped `PutImage`, full mouse & keyboard event loop: clickable links, hover preview, mouse-wheel & arrow scrolling, editable URL bar (`l`), **clickable green `TLS` security badge / `c` key live TLS 1.3 & X.509 Certificate Inspector**, **interactive Find-in-Page (`/` + `n` with gold match highlighting)**, **interactive HTML `<form>`/`<input>` GET & POST submission**, **View-Source (`u`)**, and built-in `about:home`.
 
 ---
@@ -100,8 +101,8 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
 
 ```bash
 # Build standalone static Linux ELF64 OR native Apple Silicon macOS Mach-O (ZERO gcc/clang/ld/as)
-python3 mc/build.py           # emits ./browser (64,256 B ELF64) + browser.manifest.txt
-python3 mc/build.py --macos   # emits ./browser-macos (82,224 B Apple Silicon Mach-O)
+python3 mc/build.py           # emits ./browser (65,496 B <64 KB ELF64) + browser.manifest.txt
+python3 mc/build.py --macos   # emits ./browser-macos (98,608 B 2x Retina Apple Silicon Mach-O)
 python3 mc/build.py --strip   # emits ./browser.stripped (zero section headers)
 
 # Verify strict static zero-dependency ELF64 binary & full disassembly
@@ -109,7 +110,7 @@ readelf -h browser            # ELF64, AArch64, ET_EXEC, Entry 0x400080
 readelf -l browser            # Single R E PT_LOAD segment, ZERO PT_INTERP / PT_DYNAMIC
 readelf -d browser            # "There is no dynamic section in this file."
 ldd browser                   # "not a dynamic executable"
-objdump -d browser            # 12,393 valid ARMv8-A instructions, 0 undefined/.inst
+objdump -d browser            # 13,982 valid ARMv8-A instructions, 0 undefined/.inst
 
 # Run the browser
 ./browser                                           # Interactive raw X11 GUI (about:home)
@@ -120,7 +121,7 @@ objdump -d browser            # 12,393 valid ARMv8-A instructions, 0 undefined/.
 ./browser --dump-layout https://lite.cnn.com
 ./browser --dump-http https://example.com
 
-# Run the 16-suite master audit (deterministic SHA-256 + ELF64/objdump + NIST/RFC KATs + live HTTPS + X11 GUI + fuzz)
+# Run the 18-suite master audit (deterministic SHA-256 + ELF64/objdump + NIST/RFC KATs + live HTTPS + X11 GUI + fuzz)
 python3 tests/test_audit_all.py
 
 # Run head-to-head Chromium benchmarks

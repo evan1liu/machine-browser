@@ -63,7 +63,7 @@ def _assemble_browser(
         if target == "darwin"
         else "AArch64-MachineBrowser 1.0 (static ELF64, 0 shared libs, pure ARMv8-A machine code)\n"
     )
-    s_usage     = p.cstr("AArch64 Pure Machine-Code Web Browser\nUsage: ./browser [--dump-ppm|--dump-layout|--dump-http|--tls-info|--resolve] [url]\n")
+    s_usage     = p.cstr("AArch64 Pure Machine-Code Web Browser\nUsage: ./browser [url]\n")
     s_ti_fail   = p.cstr("TLS_HANDSHAKE_FAILED\n")
     s_hdr_stat  = p.cstr("STATUS: ")
     s_hdr_url   = p.cstr(" | URL: ")

@@ -65,6 +65,7 @@ def emit_macos(p: Program) -> None:
         "setTitle": "setTitle:", "strUtf8": "stringWithUTF8String:",
         "setRel": "setReleasedWhenClosed:", "setMov": "setAcceptsMouseMovedEvents:",
         "cView": "contentView", "setWants": "setWantsLayer:", "layer": "layer",
+        "setScale": "setContentsScale:",
         "makeKey": "makeKeyAndOrderFront:", "activate": "activateIgnoringOtherApps:",
         "setCont": "setContents:", "isVis": "isVisible", "bounds": "bounds",
         "distFut": "distantFuture", "nextEv": "nextEventMatchingMask:untilDate:inMode:dequeue:",
@@ -98,12 +99,13 @@ def emit_macos(p: Program) -> None:
         p.mov(X1, X0); a1_fn(); p.ldr(X0, SP, 48); p.call_import(g_msg)
 
     # ==================================================================
-    # x11_present(): Blit BUF_FB (32bpp XRGB) -> CGImage (0x2006) -> CALayer.contents!
+    # x11_present(): Blit 2x Retina BUF_FB (32bpp XRGB) -> CGImage (0x2006) -> CALayer.contents!
     # ==================================================================
     with p.func("x11_present"):
         p.prologue([X19, X20, X21, X22, X23], stack_bytes=64)
         p.ldr(X19, STATE, ST_MAC_LAYER); p.cbz(X19, ".done")
         p.ldr(X20, STATE, ST_WIN_W); p.ldr(X21, STATE, ST_WIN_H)
+        p.lsl_imm(X20, X20, 1); p.lsl_imm(X21, X21, 1)  # 2x Retina physical pixels!
         # provider = CGDataProviderCreateWithData(NULL, BUF_FB, w*h*4, NULL)
         p.mov_imm(X0, 0); p.ldr(X1, STATE, ST_PTR_FB)
         p.mul(X2, X20, X21); p.lsl_imm(X2, X2, 2); p.mov_imm(X3, 0)
@@ -145,10 +147,12 @@ def emit_macos(p: Program) -> None:
         msg1(X20, "setTitle", lambda: p.mov(X2, X21))
         msg1(X20, "setRel", lambda: p.mov_imm(X2, 0))
         msg1(X20, "setMov", lambda: p.mov_imm(X2, 1))
-        # view = [win contentView]; [view setWantsLayer:1]; layer = [view layer]
+        # view = [win contentView]; [view setWantsLayer:1]; layer = [view layer]; [layer setContentsScale:2.0]
         msg0(X20, "cView"); p.mov(X21, X0); p.str(X21, STATE, ST_MAC_VIEW)
         msg1(X21, "setWants", lambda: p.mov_imm(X2, 1))
-        msg0(X21, "layer"); p.str(X0, STATE, ST_MAC_LAYER)
+        msg0(X21, "layer"); p.mov(X22, X0); p.str(X22, STATE, ST_MAC_LAYER)
+        p.adr(X0, sel["setScale"]); p.call_import(g_sel)
+        p.mov(X1, X0); p.mov(X0, X22); p.mov_imm(X9, 2); p.scvtf_dx(0, X9); p.call_import(g_msg)
         # Show & focus native window!
         msg1(X20, "makeKey", lambda: p.mov_imm(X2, 0))
         msg1(X19, "activate", lambda: p.mov_imm(X2, 1))

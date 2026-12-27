@@ -584,6 +584,22 @@ def emit_js(p: Program) -> None:
         p.epilogue([X19])
 
     # ------------------------------------------------------------------
+    # _js_eat(vm=X19, ch=W1) -> X0: 1 if next non-ws byte == ch (and consumed), else 0
+    # ------------------------------------------------------------------
+    with p.func("_js_eat"):
+        p.prologue([X20])
+        p.mov(X20, X1); p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.ldr(X2, X19, JVS_CUR); p.ldr(X3, X19, JVS_END)
+        p.cmp(X2, X3); p.bhs(".no")
+        p.ldrb(W4, X2, 0); p.cmp(W4, W20); p.bne(".no")
+        p.add_imm(X2, X2, 1); p.str(X2, X19, JVS_CUR)
+        p.mov_imm(X0, 1); p.b(".dn")
+        p.label(".no")
+        p.mov_imm(X0, 0)
+        p.label(".dn")
+        p.epilogue([X20])
+
+    # ------------------------------------------------------------------
     # _js_exec_stmt(vm=X0) -> executes 1 statement or `{ block }`
     # ------------------------------------------------------------------
     with p.func("_js_exec_stmt"):
@@ -610,17 +626,12 @@ def emit_js(p: Program) -> None:
         p.cmp_imm(W0, ord("{")); p.bne(".read_kw")
         p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
         p.label(".blk_loop")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
+        p.mov_imm(W1, ord("}")); p.bl("_js_eat"); p.cbnz(X0, ".done")
         p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0)
-        p.cmp_imm(W0, ord("}")); p.beq(".blk_end")
         p.ldr(X1, X19, JVS_STEPS); p.cbz(X1, ".done")
         p.ldr(X1, X19, JVS_RET_FLAG); p.cbnz(X1, ".done")
         p.mov(X0, X19); p.bl("_js_exec_stmt")
         p.b(".blk_loop")
-        p.label(".blk_end")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
-        p.b(".done")
 
         # Read identifier / keyword
         p.label(".read_kw")
@@ -666,25 +677,14 @@ def emit_js(p: Program) -> None:
         p.add(X23, X23, X22, "lsl", 6) # X23 = new fn slot
         p.mov(X0, X23); p.mov_imm(X1, 0); p.mov_imm(X2, JF_SIZE); p.bl("memset")
         p.mov(X0, X23); p.mov(X1, SP); p.mov_imm(X2, 23); p.bl("memcpy")
-        p.strb(WZR, X23, 23)
         # Parse '(p1 [, p2])'
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("(")); p.bne(".fn_body")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord(")")); p.beq(".fn_rp")
+        p.mov_imm(W1, ord("(")); p.bl("_js_eat"); p.cbz(X0, ".fn_body")
+        p.mov_imm(W1, ord(")")); p.bl("_js_eat"); p.cbnz(X0, ".fn_body")
         p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
         p.add_imm(X0, X23, JF_P1); p.mov(X1, SP); p.mov_imm(X2, 15); p.bl("memcpy")
-        p.strb(WZR, X23, JF_P1 + 15)
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord(",")); p.bne(".fn_rp")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord(",")); p.bl("_js_eat"); p.cbz(X0, ".fn_rp")
         p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
         p.add_imm(X0, X23, JF_P2); p.mov(X1, SP); p.mov_imm(X2, 15); p.bl("memcpy")
-        p.strb(WZR, X23, JF_P2 + 15)
         p.label(".fn_rp")
         p.ldr(X20, X19, JVS_CUR)
         p.label(".fn_rp_l")
@@ -711,7 +711,6 @@ def emit_js(p: Program) -> None:
         p.ldrb(W0, X20, 0)
         p.cmp_imm(W0, ord(";")); p.beq(".ret_set")
         p.cmp_imm(W0, ord("}")); p.beq(".ret_set")
-        # Evaluate into stack slot [SP+64] first so recursive calls in expr don't clobber JVS_RET_VAL!
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
         p.add_imm(X0, X19, JVS_RET_VAL); p.add_imm(X1, SP, 64); p.mov_imm(X2, 304); p.bl("memcpy")
         p.label(".ret_set")
@@ -720,28 +719,20 @@ def emit_js(p: Program) -> None:
 
         # --- document.write( <expr> ); ---
         p.label(".do_doc_write")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("(")); p.bne(".skip_to_semi")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord("(")); p.bl("_js_eat"); p.cbz(X0, ".skip_to_semi")
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
-        # Convert evaluated Value at SP+64 to string directly into JS_OUT_BASE + out_len!
         p.ldr(X22, STATE, ST_PTR_SCRATCH)
         p.mov_imm(X9, JS_OUT_BASE); p.add(X22, X22, X9)
         p.ldr(X23, X19, JVS_OUT_LEN)
         p.mov_imm(X9, JS_OUT_CAP - 300)
-        p.cmp(X23, X9); p.bhs(".dw_close")
+        p.cmp(X23, X9); p.bhs(".skip_to_semi")
         p.add_imm(X0, SP, 64); p.add(X1, X22, X23); p.bl("_js_val_to_str")
         p.add(X23, X23, X0); p.str(X23, X19, JVS_OUT_LEN)
-        p.label(".dw_close")
         p.b(".skip_to_semi")
 
         # --- document.title = <expr>; ---
         p.label(".do_doc_title")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("=")); p.bne(".skip_to_semi")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord("=")); p.bl("_js_eat"); p.cbz(X0, ".skip_to_semi")
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
         p.add_imm(X0, SP, 64); p.ldr(X1, STATE, ST_PTR_TITLE); p.bl("_js_val_to_str")
         p.str(X0, STATE, ST_TITLE_LEN)
@@ -749,10 +740,7 @@ def emit_js(p: Program) -> None:
 
         # --- document.body.style.backgroundColor = "#..."; ---
         p.label(".do_doc_bg")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("=")); p.bne(".skip_to_semi")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord("=")); p.bl("_js_eat"); p.cbz(X0, ".skip_to_semi")
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
         p.add_imm(X0, SP, 80); p.bl("strlen")
         p.mov(X1, X0); p.add_imm(X0, SP, 80); p.bl("parse_css_color")
@@ -762,19 +750,12 @@ def emit_js(p: Program) -> None:
 
         # --- if (cond) stmt [else stmt] ---
         p.label(".do_if")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("(")); p.bne(".skip_to_semi")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord("(")); p.bl("_js_eat"); p.cbz(X0, ".skip_to_semi")
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord(")")); p.bne(".done")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord(")")); p.bl("_js_eat"); p.cbz(X0, ".done")
         p.ldr(X22, SP, 72)             # truthiness = ival != 0
         p.cbz(X22, ".if_false")
         p.mov(X0, X19); p.bl("_js_exec_stmt")
-        # Check & skip optional 'else'
         p.ldr(X23, X19, JVS_CUR)
         p.mov(X0, X19); p.mov(X1, SP); p.bl("_js_read_ident")
         p.mov(X0, SP); p.adr(X1, k_else); p.bl("strcmp")
@@ -792,20 +773,14 @@ def emit_js(p: Program) -> None:
 
         # --- while (cond) stmt ---
         p.label(".do_while")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("(")); p.bne(".skip_to_semi")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
-        p.str(X20, SP, 368)            # [SP+368] = cond_ptr
+        p.mov_imm(W1, ord("(")); p.bl("_js_eat"); p.cbz(X0, ".skip_to_semi")
+        p.ldr(X0, X19, JVS_CUR); p.str(X0, SP, 368)
         p.label(".w_loop")
         p.ldr(X0, X19, JVS_STEPS); p.cbz(X0, ".done")
         p.ldr(X0, X19, JVS_RET_FLAG); p.cbnz(X0, ".done")
         p.ldr(X0, SP, 368); p.str(X0, X19, JVS_CUR)
         p.mov(X0, X19); p.add_imm(X1, SP, 64); p.bl("_js_eval_expr")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord(")")); p.bne(".done")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord(")")); p.bl("_js_eat"); p.cbz(X0, ".done")
         p.ldr(X0, SP, 72)
         p.cbz(X0, ".w_exit")
         p.mov(X0, X19); p.bl("_js_exec_stmt")
@@ -815,10 +790,7 @@ def emit_js(p: Program) -> None:
 
         # --- for (init; cond; step) stmt ---
         p.label(".do_for")
-        p.mov(X0, X19); p.bl("_js_skip_ws")
-        p.ldr(X20, X19, JVS_CUR); p.cmp(X20, X21); p.bhs(".done")
-        p.ldrb(W0, X20, 0); p.cmp_imm(W0, ord("(")); p.bne(".skip_to_semi")
-        p.add_imm(X20, X20, 1); p.str(X20, X19, JVS_CUR)
+        p.mov_imm(W1, ord("(")); p.bl("_js_eat"); p.cbz(X0, ".skip_to_semi")
         # 1. Execute init statement (consumes up to first ';')
         p.mov(X0, X19); p.bl("_js_exec_stmt")
         # 2. Record cond_ptr at [SP+368], scan to next ';' -> step_ptr [SP+376], scan to ')' -> body_ptr [SP+384]

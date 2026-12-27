@@ -5,6 +5,7 @@ environment lookup, monotonic millisecond timing, and arena initialization.
 """
 
 from __future__ import annotations
+import struct
 from .arch64 import (
     X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16,
     X19, X20, X21, X22, X23, X24, X25, X26, X27, STATE, FP, LR, SP, XZR,
@@ -18,16 +19,19 @@ from .syscalls import (
     SIGPIPE, SIG_IGN,
 )
 from .state import (
-    ARENA_SIZE,
+    ARENA_SIZE, ARENA_SIZE_MAC,
     OFF_BUF_URL, OFF_BUF_HOST, OFF_BUF_PATH, OFF_BUF_TITLE, OFF_BUF_STATUS,
     OFF_BUF_URL_INPUT, OFF_BUF_SCRATCH, OFF_BUF_HISTORY, OFF_BUF_TLS,
     OFF_BUF_CSS_VARS, OFF_BUF_CSS_RULES, OFF_BUF_LINKS, OFF_BUF_DRAW_CMDS, OFF_BUF_TEXT_POOL,
     OFF_BUF_HTTP_RAW, OFF_BUF_HTTP_BODY, OFF_BUF_FB, OFF_BUF_IMG_POOL,
+    OFF_BUF_FONT_VEC, OFF_BUF_GLYPH_CACHE, OFF_BUF_VEC_SCRATCH,
+    OFF_BUF_FB_MAC, OFF_BUF_FONT_VEC_MAC, OFF_BUF_GLYPH_CACHE_MAC, OFF_BUF_VEC_SCRATCH_MAC,
     ST_ARGC, ST_ARGV, ST_ENVP, ST_START_MS, ST_WIN_W, ST_WIN_H,
     ST_PTR_URL, ST_PTR_HOST, ST_PTR_PATH, ST_PTR_TITLE, ST_PTR_STATUS,
     ST_PTR_URL_INPUT, ST_PTR_SCRATCH, ST_PTR_HISTORY, ST_PTR_TLS,
     ST_PTR_CSS_VARS, ST_PTR_CSS_RULES, ST_PTR_LINKS, ST_PTR_DRAW_CMDS, ST_PTR_TEXT_POOL,
     ST_PTR_HTTP_RAW, ST_PTR_HTTP_BODY, ST_PTR_FB, ST_PTR_IMG_POOL,
+    ST_PTR_FONT_VEC, ST_PTR_GLYPH_CACHE, ST_PTR_VEC_SCRATCH,
     ST_HOVER_LINK, ST_HIST_POS, ST_PAGE_BG, ST_HTTP_CLEN,
     DEFAULT_WIN_W, DEFAULT_WIN_H,
 )
@@ -37,6 +41,39 @@ def emit_runtime(p: Program, entry_fn: str = "browser_main") -> None:
     """Emit `_start` and all core libc-free runtime routines in raw AArch64 machine code."""
 
     is_mac = (p.target == "darwin")
+    buf_table = [
+        (ST_PTR_URL,         OFF_BUF_URL),
+        (ST_PTR_HOST,        OFF_BUF_HOST),
+        (ST_PTR_PATH,        OFF_BUF_PATH),
+        (ST_PTR_TITLE,       OFF_BUF_TITLE),
+        (ST_PTR_STATUS,      OFF_BUF_STATUS),
+        (ST_PTR_URL_INPUT,   OFF_BUF_URL_INPUT),
+        (ST_PTR_SCRATCH,     OFF_BUF_SCRATCH),
+        (ST_PTR_HISTORY,     OFF_BUF_HISTORY),
+        (ST_PTR_TLS,         OFF_BUF_TLS),
+        (ST_PTR_CSS_VARS,    OFF_BUF_CSS_VARS),
+        (ST_PTR_CSS_RULES,   OFF_BUF_CSS_RULES),
+        (ST_PTR_LINKS,       OFF_BUF_LINKS),
+        (ST_PTR_DRAW_CMDS,   OFF_BUF_DRAW_CMDS),
+        (ST_PTR_TEXT_POOL,   OFF_BUF_TEXT_POOL),
+        (ST_PTR_HTTP_RAW,    OFF_BUF_HTTP_RAW),
+        (ST_PTR_HTTP_BODY,   OFF_BUF_HTTP_BODY),
+        (ST_PTR_FB,          OFF_BUF_FB_MAC if is_mac else OFF_BUF_FB),
+        (ST_PTR_IMG_POOL,    OFF_BUF_IMG_POOL),
+        (ST_PTR_FONT_VEC,    OFF_BUF_FONT_VEC_MAC if is_mac else OFF_BUF_FONT_VEC),
+        (ST_PTR_GLYPH_CACHE, OFF_BUF_GLYPH_CACHE_MAC if is_mac else OFF_BUF_GLYPH_CACHE),
+        (ST_PTR_VEC_SCRATCH, OFF_BUF_VEC_SCRATCH_MAC if is_mac else OFF_BUF_VEC_SCRATCH),
+    ]
+    # Pack compactly on Linux as <HH (st_off, buf_off >> 9) = 88 B; <II on macOS (64 MB arena)
+    buf_tbl_bytes = bytearray()
+    for st_off, buf_off in buf_table:
+        if is_mac:
+            buf_tbl_bytes += struct.pack("<II", st_off, buf_off)
+        else:
+            assert (buf_off & 0x1FF) == 0 and (buf_off >> 9) <= 0xFFFF
+            buf_tbl_bytes += struct.pack("<HH", st_off, buf_off >> 9)
+    buf_tbl_bytes += struct.pack("<II" if is_mac else "<HH", 0, 0)
+    lbl_buf_tbl = p.rodata(bytes(buf_tbl_bytes), align=4, name="arena_buf_tbl", dedup=False)
 
     # ------------------------------------------------------------------
     # _start: Linux ELF64 (stack) or Darwin Mach-O LC_MAIN (X0=argc, X1=argv, X2=envp)
@@ -68,7 +105,7 @@ def emit_runtime(p: Program, entry_fn: str = "browser_main") -> None:
 
         # mmap(NULL, ARENA_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)
         p.mov_imm(X0, 0)
-        p.mov_imm(X1, ARENA_SIZE)
+        p.mov_imm(X1, ARENA_SIZE_MAC if is_mac else ARENA_SIZE)
         p.mov_imm(X2, PROT_READ | PROT_WRITE)
         p.mov_imm(X3, 0x1002 if is_mac else (MAP_PRIVATE | MAP_ANONYMOUS))
         p.mov_imm(X4, -1)
@@ -101,31 +138,20 @@ def emit_runtime(p: Program, entry_fn: str = "browser_main") -> None:
         p.mov_imm(X0, 0x000F172A)      # Default dark slate page background
         p.str(X0, STATE, ST_PAGE_BG)
 
-        # Precompute all buffer base pointers inside STATE header
-        buf_table = [
-            (ST_PTR_URL,       OFF_BUF_URL),
-            (ST_PTR_HOST,      OFF_BUF_HOST),
-            (ST_PTR_PATH,      OFF_BUF_PATH),
-            (ST_PTR_TITLE,     OFF_BUF_TITLE),
-            (ST_PTR_STATUS,    OFF_BUF_STATUS),
-            (ST_PTR_URL_INPUT, OFF_BUF_URL_INPUT),
-            (ST_PTR_SCRATCH,   OFF_BUF_SCRATCH),
-            (ST_PTR_HISTORY,   OFF_BUF_HISTORY),
-            (ST_PTR_TLS,       OFF_BUF_TLS),
-            (ST_PTR_CSS_VARS,  OFF_BUF_CSS_VARS),
-            (ST_PTR_CSS_RULES, OFF_BUF_CSS_RULES),
-            (ST_PTR_LINKS,     OFF_BUF_LINKS),
-            (ST_PTR_DRAW_CMDS, OFF_BUF_DRAW_CMDS),
-            (ST_PTR_TEXT_POOL, OFF_BUF_TEXT_POOL),
-            (ST_PTR_HTTP_RAW,  OFF_BUF_HTTP_RAW),
-            (ST_PTR_HTTP_BODY, OFF_BUF_HTTP_BODY),
-            (ST_PTR_FB,        OFF_BUF_FB),
-            (ST_PTR_IMG_POOL,  OFF_BUF_IMG_POOL),
-        ]
-        for st_off, buf_off in buf_table:
-            p.mov_imm(X1, buf_off)
-            p.add(X1, STATE, X1)
-            p.str(X1, STATE, st_off)
+        # Table-driven initialization of all arena buffer pointers (compact!)
+        p.adr(X0, lbl_buf_tbl)
+        p.label(".bt_lp")
+        if is_mac:
+            p.ldr_post(W1, X0, 4); p.ldr_post(W2, X0, 4)
+            p.cbz(W1, ".bt_dn")
+            p.add(X3, STATE, X2)
+        else:
+            p.ldrh_post(W1, X0, 2); p.ldrh_post(W2, X0, 2)
+            p.cbz(W1, ".bt_dn")
+            p.add(X3, STATE, X2, "lsl", 9)
+        p.str_reg(X3, STATE, X1)
+        p.b(".bt_lp")
+        p.label(".bt_dn")
 
         # Record startup monotonic timestamp (ms)
         p.bl("clock_ms")

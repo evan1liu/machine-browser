@@ -11,12 +11,11 @@ from __future__ import annotations
 import struct
 from .arch64 import (
     X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15,
-    X19, X20, X21, X22, X23, X24, X25, X26, X27, STATE, SP, XZR,
+    X19, X20, X21, X22, X23, X24, X25, X26, X27, STATE, FP, LR, SP, XZR,
     W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15,
     W19, W20, W21, W22, W23, W24, W25, W26, W27, WZR,
 )
 from .program import Program
-from .font8x16 import build_font8x16_with_adv
 from .mod_css import (
     emit_css,
     COLOR_NONE, COLOR_INHERIT,
@@ -47,6 +46,7 @@ from .state import (
     INP_OFF_NAME, INP_OFF_ACTION, INP_OFF_VAL,
     ST_PTR_URL, ST_PTR_URL_INPUT, ST_PTR_TITLE, ST_PTR_SCRATCH, ST_PTR_LINKS,
     ST_PTR_DRAW_CMDS, ST_PTR_TEXT_POOL,
+    ST_PTR_FONT_VEC, ST_FONT_READY, FV_GLYPHS_OFF,
     CAP_DRAW_CMDS, CAP_TEXT_POOL, CAP_LINKS,
     CHROME_TOP_H, CHROME_BOT_H,
 )
@@ -202,12 +202,9 @@ DEFAULT_LITE_LK = 0x001D4ED8
 
 
 def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> None:
-    """Emit CSS3 engine, proportional text metrics, HTML5 tokenizer, and Flexbox/Box layout engine."""
+    """Emit CSS3 engine, proportional TrueType text metrics, HTML5 tokenizer, and Flexbox/Box layout engine."""
 
     emit_css(p, has_net=has_img)
-
-    _, font_adv_bytes = build_font8x16_with_adv()
-    lbl_font_adv = p.rodata(font_adv_bytes, align=8, name="font_adv_8", dedup=False)
 
     entities = [
         ("amp", ord("&")), ("lt", ord("<")), ("gt", ord(">")), ("quot", ord('"')),
@@ -333,19 +330,33 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
     s_img_close  = p.cstr("]")
 
     # ==================================================================
-    # font_char_adv(ch=W0, char_w=X1, flags=W2) -> X0: pixel advance
+    # font_char_adv(ch=W0, char_w=X1, flags=W2) -> X0: TrueType proportional px advance
+    # Reads unpacked EM advance width (1/64 of px_h = 1/32 of char_w) from BUF_FONT_VEC!
     # ==================================================================
     with p.func("font_char_adv"):
-        p.tst_imm(W2, FLG_CODE | FLG_PRE); p.bne(".mono")
-        p.sub_imm(W0, W0, 32)
-        p.cmp_imm(W0, 94); p.bhi(".mono")
-        p.adr(X3, lbl_font_adv); p.ldrb_reg(W3, X3, X0)
-        p.tst_imm(W2, FLG_BOLD); p.beq(".nb")
-        p.cbz(W0, ".nb"); p.add_imm(W3, W3, 1)
-        p.label(".nb")
-        p.mul(X0, X3, X1); p.add_imm(X0, X0, 4); p.lsr_imm(X0, X0, 3); p.ret()
-        p.label(".mono")
-        p.mov(X0, X1); p.ret()
+        if not has_img:
+            p.mov(X0, X1); p.ret()
+        else:
+            p.tst_imm(W2, FLG_CODE | FLG_PRE); p.bne(".mono")
+            p.ldr(X3, STATE, ST_FONT_READY); p.cbz(X3, ".init_slow")
+            p.label(".ready")
+            p.sub_imm(W0, W0, 32)
+            p.cmp_imm(W0, 94); p.bhi(".mono")
+            p.ldr(X3, STATE, ST_PTR_FONT_VEC); p.add_imm(X3, X3, FV_GLYPHS_OFF)
+            p.add(X3, X3, X0, "lsl", 3); p.ldrb(W3, X3, 0)
+            p.mul(X4, X3, X1); p.add_imm(X4, X4, 16); p.lsr_imm(X4, X4, 5)
+            p.tst_imm(W2, FLG_BOLD); p.beq(".ret4")
+            p.cbz(W0, ".ret4")
+            p.lsr_imm(X5, X1, 4); p.add_imm(X5, X5, 1); p.add(X4, X4, X5)
+            p.label(".ret4")
+            p.mov(X0, X4); p.ret()
+            p.label(".mono")
+            p.mov(X0, X1); p.ret()
+            p.label(".init_slow")
+            p.stp_pre(FP, LR, SP, -48); p.stp(X0, X1, SP, 16); p.str(X2, SP, 32)
+            p.bl("vec_font_init")
+            p.ldr(X2, SP, 32); p.ldp(X0, X1, SP, 16); p.ldp_post(FP, LR, SP, 48)
+            p.b(".ready")
 
     # ==================================================================
     # text_measure_px(ptr=X0, len=X1, char_w=X2, flags=W3) -> X0: px width
@@ -811,7 +822,19 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.add_imm(X19, X19, 1)
         p.cmp_imm(W0, 32); p.bhs(".t_hi"); p.mov_imm(W0, ord(" ")); p.b(".t_st")
         p.label(".t_hi")
-        p.cmp_imm(W0, 126); p.bhi(".tloop")
+        p.cmp_imm(W0, 126); p.bls(".t_st")
+        p.cmp_imm(W0, 0xC2); p.bne(".t_e2")
+        p.cmp(X19, X20); p.bhs(".tloop"); p.ldrb_post(W1, X19, 1)
+        p.cmp_imm(W1, 0xA0); p.bne(".t_b7"); p.mov_imm(W0, ord(" ")); p.b(".t_st")
+        p.label(".t_b7")
+        p.cmp_imm(W1, 0xB7); p.bne(".tloop"); p.mov_imm(W0, ord("-")); p.b(".t_st")
+        p.label(".t_e2")
+        p.cmp_imm(W0, 0xE2); p.bne(".tloop")
+        p.add_imm(X1, X19, 1); p.cmp(X1, X20); p.bhs(".tloop")
+        p.ldrb(W1, X19, 0); p.ldrb(W2, X19, 1); p.add_imm(X19, X19, 2)
+        p.cmp_imm(W1, 0x80); p.bne(".tloop")
+        p.cmp_imm(W2, 0x93); p.blo(".tloop"); p.cmp_imm(W2, 0x95); p.bhi(".tloop")
+        p.mov_imm(W0, ord("-"))
         p.label(".t_st")
         p.strb_reg(W0, X22, X23); p.add_imm(X23, X23, 1); p.b(".tloop")
         p.label(".tdone")
@@ -1426,13 +1449,13 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.mov_imm(W1, DEFAULT_DARK_FG); p.mov_imm(W2, DEFAULT_LITE_FG)
         p.cmp_imm(W0, 0); p.csel(W1, W2, W1, "ne"); p.str(W1, X27, SF_COLOR)
 
-        # 4. font-size -> char_w (8..30)
+        # 4. Continuous CSS font-size -> char_w (6..40 -> true 12px..80px vector typography!)
         p.label(".c_fs")
         p.tst_imm(W25, CSS_M_FSIZE); p.beq(".c_flgs")
-        p.ldr(W0, X26, RULE_OFF_FSIZE); p.mov_imm(W1, 8)
-        for thr, cw in ((18, 10), (22, 12), (28, 16), (40, 22), (56, 30)):
-            p.cmp_imm(W0, thr); p.blo(".c_fs_st"); p.mov_imm(W1, cw)
-        p.label(".c_fs_st")
+        p.ldr(W0, X26, RULE_OFF_FSIZE)
+        p.add_imm(W1, W0, 1); p.lsr_imm(W1, W1, 1)
+        p.cmp_imm(W1, 6);  p.mov_imm(W2, 6);  p.csel(W1, W2, W1, "lo")
+        p.cmp_imm(W1, 40); p.mov_imm(W2, 40); p.csel(W1, W2, W1, "hi")
         p.str(W1, X27, SF_CHARW)
 
         # 5. Flag-based CSS properties (font-weight, text-transform, text-decoration, list-style)
@@ -1782,7 +1805,9 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.sub_imm(X13, X24, SF_SIZE)
         p.ldrsw(X11, X24, SF_BOX_LEFT_X); p.ldrsw(X9, X13, SF_LEFT_X)
         p.ldrsw(X12, X24, SF_BOX_TOP_Y);  p.ldr(X6, SP, 8)
-        p.ldr(X7, X21, LV_LINE_H); p.add_imm(X8, X6, 4); p.cmp(X7, X8); p.csel(X7, X8, X7, "lt")
+        p.ldr(X7, X21, LV_LINE_H)
+        p.add_imm(X8, X6, 4); p.cmp_imm(X6, 36); p.csel(X8, X6, X8, "hs")
+        p.cmp(X7, X8); p.csel(X7, X8, X7, "lt")
         p.add(X10, X12, X7); p.str(X10, SP, 16)
         p.sub(X4, X9, X11); p.sub(X5, X10, X12)
         p.ldrh(W0, X24, SF_START_CMD); p.ldr(X1, STATE, ST_DRAW_CNT)
@@ -1790,7 +1815,8 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
         p.sub_imm(X13, X24, SF_SIZE); p.ldrsw(X9, X13, SF_LEFT_X); p.ldp(X4, X6, SP, 0)
         p.add(X9, X9, X4); p.str(X9, X21, LV_CUR_X)
         p.ldr(X10, SP, 16); p.str(X10, X21, LV_CUR_Y)
-        p.add_imm(X6, X6, 4); p.str(X6, X21, LV_LINE_H)
+        p.add_imm(X8, X6, 4); p.cmp_imm(X6, 36); p.csel(X6, X6, X8, "hs")
+        p.str(X6, X21, LV_LINE_H)
         p.ldrh(W0, X24, SF_START_CMD); p.str(X0, X21, LV_LINE_START_CMD)
         p.ldrsw(X0, X25, FI_START_LK); p.str(X0, X21, LV_LINE_START_LINK)
         p.str(XZR, X21, LV_AT_LINE_START); p.mov_imm(X0, -1); p.str(X0, X21, LV_LINE_CMD_IDX)
@@ -1798,7 +1824,8 @@ def emit_html_css(p: Program, has_img: bool = False, has_js: bool = False) -> No
 
         p.label(".ib_np_fit")
         p.str(X7, X21, LV_CUR_X); p.str(X5, X21, LV_CUR_Y)
-        p.add_imm(X6, X6, 4); p.ldr(X7, X21, LV_LINE_H); p.cmp(X6, X7); p.csel(X7, X6, X7, "gt")
+        p.add_imm(X8, X6, 4); p.cmp_imm(X6, 36); p.csel(X6, X6, X8, "hs")
+        p.ldr(X7, X21, LV_LINE_H); p.cmp(X6, X7); p.csel(X7, X6, X7, "gt")
         p.str(X7, X21, LV_LINE_H); p.str(XZR, X21, LV_AT_LINE_START)
         p.mov_imm(X0, -1); p.str(X0, X21, LV_LINE_CMD_IDX); p.b(".chk_pos_restore")
 

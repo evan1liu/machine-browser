@@ -235,6 +235,15 @@ def emit_css(p: Program, has_net: bool = True) -> None:
     s_file_p    = p.cstr("file://")
 
     # ==================================================================
+    # _css_pfx(ptr=X0, len=X1, cstr=X2, plen=X3) -> X0: 0 if len>=plen and memcasecmp==0 else 1
+    # ==================================================================
+    with p.func("_css_pfx"):
+        p.cmp(X1, X3); p.blo(".no")
+        p.mov(X1, X2); p.mov(X2, X3); p.b("memcasecmp")
+        p.label(".no")
+        p.mov_imm(X0, 1); p.ret()
+
+    # ==================================================================
     # _css_find_ci(hay=X0, hlen=X1, needle=X2, nlen=X3) -> X0: ptr or 0
     # ==================================================================
     with p.func("_css_find_ci"):
@@ -417,33 +426,29 @@ def emit_css(p: Program, has_net: bool = True) -> None:
         p.mov_imm(X0, COLOR_NONE); p.mov_imm(X1, 1); p.b(".dn")
 
         p.label(".chk_fn")
-        p.cmp_imm(X20, 11); p.blo(".chk_rgb")
-        p.mov(X0, X19); p.adr(X1, s_ldark_pfx); p.mov_imm(X2, 11); p.bl("memcasecmp")
+        p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_ldark_pfx); p.mov_imm(X3, 11); p.bl("_css_pfx")
         p.cbnz(X0, ".chk_cm")
         p.add_imm(X0, X19, 11); p.add(X1, X19, X20); p.bl("_css_split_arg")
         p.mov(X0, X2); p.add(X1, X19, X20); p.bl("_css_split_arg")
         p.cbz(X1, ".fail"); p.bl("parse_css_color"); p.b(".dn")
 
         p.label(".chk_cm")
-        p.mov(X0, X19); p.adr(X1, s_cmix_pfx); p.mov_imm(X2, 10); p.bl("memcasecmp"); p.cbz(X0, ".sic")
-        p.cmp_imm(X20, 17); p.blo(".chk_rgb")
-        p.mov(X0, X19); p.adr(X1, s_lgrad_pfx); p.mov_imm(X2, 16); p.bl("memcasecmp"); p.cbnz(X0, ".chk_rgb")
+        p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_cmix_pfx); p.mov_imm(X3, 10); p.bl("_css_pfx"); p.cbz(X0, ".sic")
+        p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_lgrad_pfx); p.mov_imm(X3, 16); p.bl("_css_pfx"); p.cbnz(X0, ".chk_rgb")
         p.label(".sic")
         p.add_imm(X21, X19, 10); p.add(X22, X19, X20)
         p.label(".sicl")
         p.cmp(X21, X22); p.bhs(".fail"); p.ldrb(W0, X21, 0)
         p.cmp_imm(W0, ord("#")); p.beq(".sict")
-        p.sub(X1, X22, X21); p.cmp_imm(X1, 6); p.blo(".sica")
-        p.mov(X0, X21); p.adr(X1, s_var_pfx); p.mov_imm(X2, 4); p.bl("memcasecmp"); p.cbz(X0, ".sict")
-        p.label(".sica")
+        p.mov(X0, X21); p.sub(X1, X22, X21); p.adr(X2, s_var_pfx); p.mov_imm(X3, 4); p.bl("_css_pfx"); p.cbz(X0, ".sict")
         p.add_imm(X21, X21, 1); p.b(".sicl")
         p.label(".sict")
         p.mov(X0, X21); p.sub(X1, X22, X21); p.bl("parse_css_color"); p.cbnz(X1, ".dn")
         p.add_imm(X21, X21, 1); p.b(".sicl")
 
         p.label(".chk_rgb")
+        p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_rgb_pfx); p.mov_imm(X3, 3); p.bl("_css_pfx"); p.cbnz(X0, ".chk_nm")
         p.cmp_imm(X20, 6); p.blo(".chk_nm")
-        p.mov(X0, X19); p.adr(X1, s_rgb_pfx); p.mov_imm(X2, 3); p.bl("memcasecmp"); p.cbnz(X0, ".chk_nm")
         p.ldrb(W0, X19, 3); p.cmp_imm(W0, ord("(")); p.beq(".rgbg")
         p.orr_imm(W0, W0, 0x20); p.cmp_imm(W0, ord("a")); p.bne(".chk_nm")
         p.add_imm(X19, X19, 1); p.sub_imm(X20, X20, 1)
@@ -490,11 +495,10 @@ def emit_css(p: Program, has_net: bool = True) -> None:
         p.cbz(X20, ".fail")
 
         # Math functions: clamp(0), min(1), max(2), calc(3)
-        p.cmp_imm(X20, 6); p.blo(".pnum")
-        p.mov_imm(X24, 0); p.mov(X0, X19); p.adr(X1, s_clamp_pfx); p.mov_imm(X2, 6); p.bl("memcasecmp"); p.cbz(X0, ".fn_args")
-        p.mov_imm(X24, 1); p.mov(X0, X19); p.adr(X1, s_min_pfx);   p.mov_imm(X2, 4); p.bl("memcasecmp"); p.cbz(X0, ".fn_args")
-        p.mov_imm(X24, 2); p.mov(X0, X19); p.adr(X1, s_max_pfx);   p.mov_imm(X2, 4); p.bl("memcasecmp"); p.cbz(X0, ".fn_args")
-        p.mov(X0, X19); p.adr(X1, s_calc_pfx); p.mov_imm(X2, 5); p.bl("memcasecmp"); p.cbnz(X0, ".pnum")
+        p.mov_imm(X24, 0); p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_clamp_pfx); p.mov_imm(X3, 6); p.bl("_css_pfx"); p.cbz(X0, ".fn_args")
+        p.mov_imm(X24, 1); p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_min_pfx);   p.mov_imm(X3, 4); p.bl("_css_pfx"); p.cbz(X0, ".fn_args")
+        p.mov_imm(X24, 2); p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_max_pfx);   p.mov_imm(X3, 4); p.bl("_css_pfx"); p.cbz(X0, ".fn_args")
+        p.mov(X0, X19); p.mov(X1, X20); p.adr(X2, s_calc_pfx); p.mov_imm(X3, 5); p.bl("_css_pfx"); p.cbnz(X0, ".pnum")
 
         # calc(lhs [+/- rhs])
         p.add_imm(X0, X19, 5); p.add(X22, X19, X20); p.mov(X1, X22); p.bl("_css_next_tok")

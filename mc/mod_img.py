@@ -120,7 +120,7 @@ def emit_img(p: Program) -> None:
     s_jpeg_ext     = p.cstr(".jpeg")
     s_http_get     = p.cstr("GET ")
     s_http_h11     = p.cstr(" HTTP/1.1\r\nHost: ")
-    s_http_imgtail = p.cstr("\r\nUser-Agent: MachineBrowser/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+    s_http_imgtail = p.cstr("\r\nUser-Agent: MB/1.0\r\nConnection: close\r\n\r\n")
     s_te_chunk     = p.cstr("chunked")
 
     # ==================================================================

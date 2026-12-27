@@ -1,8 +1,9 @@
 """Global runtime State struct offsets (pinned in register X28 / STATE) and arena map."""
 
-ARENA_SIZE = 0x2000000  # 32 MB virtual anonymous mmap (demand-paged!)
+ARENA_SIZE = 0x2000000      # 32 MB virtual anonymous mmap on Linux (demand-paged!)
+ARENA_SIZE_MAC = 0x4000000  # 64 MB virtual anonymous mmap on macOS (2x Retina FB + glyph cache)
 
-# Fixed offsets inside the 32 MB arena
+# Fixed offsets inside the arena
 OFF_BUF_URL        = 0x001000   # 4 KB  current URL
 OFF_BUF_HOST       = 0x002000   # 1 KB  parsed host
 OFF_BUF_PATH       = 0x002400   # 4 KB  parsed path + query
@@ -19,8 +20,30 @@ OFF_BUF_DRAW_CMDS  = 0x0FC000   # 2 MB  display list (32768 * 64 B)
 OFF_BUF_TEXT_POOL  = 0x2FC000   # 2 MB  decoded text & entity pool
 OFF_BUF_HTTP_RAW   = 0x4FC000   # 4 MB  raw HTTP/HTTPS receive buffer
 OFF_BUF_HTTP_BODY  = 0x8FC000   # 4 MB  decoded HTTP body (dechunked)
-OFF_BUF_FB         = 0xCFC000   # 10 MB 32bpp XRGB framebuffer (up to 1440x1440+)
-OFF_BUF_IMG_POOL   = 0x16FC000  # 5 MB  decoded inline image pool
+OFF_BUF_FB         = 0xCFC000   # 10 MB 32bpp XRGB framebuffer on Linux (up to 1440x1440+)
+OFF_BUF_IMG_POOL   = 0x16FC000  # 5 MB  decoded inline image pool (0x16FC000..0x1BFC000)
+OFF_BUF_FONT_VEC   = 0x1C00000  # 32 KB unpacked TrueType vector outline font tables
+OFF_BUF_GLYPH_CACHE = 0x1C10000 # 2 MB  direct-mapped glyph cache (256 * 8 KB on Linux)
+OFF_BUF_VEC_SCRATCH = 0x1E20000 # 128 KB vector scanline rasterizer edges/hits/ring
+
+# macOS 2x Retina arena layout (inside 64 MB arena: 0x0000000..0x4000000)
+OFF_BUF_FB_MAC          = 0x1C00000  # 24 MB 2x Retina framebuffer (up to 2880x2048!)
+OFF_BUF_FONT_VEC_MAC    = 0x3400000  # 32 KB unpacked TrueType vector outline font tables
+OFF_BUF_GLYPH_CACHE_MAC = 0x3410000  # 8 MB  direct-mapped glyph cache (256 * 32 KB for 2x Retina)
+OFF_BUF_VEC_SCRATCH_MAC = 0x3C10000  # 128 KB vector scanline rasterizer edges/hits/ring
+
+# Unpacked TrueType vector font sub-table offsets inside BUF_FONT_VEC
+FV_GLYPHS_OFF  = 0x2000   # 95 * 8 B: +0 u8 adv_q, +1 u8 n_cont, +2 u16 first_cont, +4 u32 first_pt
+FV_PT_X_OFF    = 0x2400   # u8[2048] absolute x (0..127)
+FV_PT_Y_OFF    = 0x2C00   # u8[2048] absolute y (0..127)
+FV_PT_ON_OFF   = 0x3400   # u8[2048] on-curve flag (0/1)
+FV_CLENS_OFF   = 0x3C00   # u8[512]  point count per contour
+
+# Vector rasterizer scratch sub-offsets inside BUF_VEC_SCRATCH
+VS_EDGES_OFF   = 0x00000  # 512 * 32 B = 16 KB: +0 s32 x0, +4 s32 y0, +8 s32 x1, +12 s32 y1, +16 s32 dir
+VS_HITS_OFF    = 0x04000  # 256 * 8 B  = 2 KB:  +0 s32 ix, +4 s32 dir
+VS_EXP_OFF     = 0x05000  # 256 * 4 B  = 1 KB:  expanded contour pts (+0 u8 x2, +1 u8 y2, +2 u8 on)
+VS_RING_OFF    = 0x08000  # 32 * 1024 B = 32 KB: sub-scanline rolling ring buffer for 2D bold
 
 # Capacities
 CAP_HTTP_RAW       = 0x400000 - 4096
@@ -143,8 +166,11 @@ ST_DNS_CACHE_IP    = 0x2A8  # cached IPv4 for last resolved host (stored at BUF_
 ST_CSS_VAR_CNT     = 0x2B0  # count of parsed CSS custom properties (--*)
 ST_CSS_FETCH_CNT   = 0x2B8  # count of fetched external <link rel="stylesheet"> files
 ST_PTR_CSS_VARS    = 0x2C0  # base pointer to BUF_CSS_VARS (256 * 128 B)
-ST_FONT_READY      = 0x3F8  # 1 once DEFLATE-compressed 8x16 font is inflated into STATE+0x400
-ST_FONT_BUF        = 0x400  # 1,520 B inflated 8x16 bitmap font inside page 0 of arena (0x400..0x9EF)
+ST_PTR_FONT_VEC    = 0x2C8  # base pointer to BUF_FONT_VEC (unpacked TrueType vector font)
+ST_PTR_GLYPH_CACHE = 0x2D0  # base pointer to BUF_GLYPH_CACHE (256-slot AA glyph cache)
+ST_PTR_VEC_SCRATCH = 0x2D8  # base pointer to BUF_VEC_SCRATCH (edges/hits/ring)
+ST_FONT_READY      = 0x3F8  # 1 once DEFLATE-compressed TrueType vector font is unpacked
+ST_FONT_BUF        = 0x400  # reserved page-0 scratch area
 
 # Mode enum
 MODE_X11         = 0

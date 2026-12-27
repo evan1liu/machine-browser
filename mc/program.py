@@ -571,10 +571,12 @@ class Program:
         """Emit raw OS syscall (Linux `mov x8; svc #0` or Darwin `mov x16; svc #0x80` + -errno)."""
         if self.target == "darwin":
             dnr = _LINUX_TO_DARWIN_SYS[nr]
+            lbl_ok = self.fresh("sysok")
             self.movz(X16, dnr)
             self.svc(0x80)
-            self.emit(enc_b_cond("cc", 8))  # skip neg when Carry clear (success)
+            self.blo(lbl_ok)  # skip neg when Carry clear (success); labeled for outliner safety!
             self.neg(X0, X0)
+            self.label(lbl_ok)
         else:
             self.movz(X8, nr)
             self.svc(0)
@@ -868,9 +870,262 @@ class Program:
     # Resolution & ELF64 Emission
     # ------------------------------------------------------------------
 
+    def _outline_machine_code(self) -> None:
+        """Principled LLVM-style AArch64 MachineOutliner (`-moutline`) with exact suffix tail-sharing.
+
+        Outlines repeated LR/SP-safe instruction sequences across non-leaf functions into shared
+        stubs at the end of `.text`. Strictly preserves AAPCS64 stack frames, LR, SP, and NZCV.
+        """
+        if len(self.words) < 2000:
+            return
+        import collections
+
+        for _pass_iter in range(3):
+            ws = self.words
+            n_words = len(ws)
+            fx_map = {fx.word_index: fx for fx in self.fixups}
+            label_idxs = {off // 4 for off in self.text_labels.values()}
+
+            # Only outline inside functions with an outlined prologue (`MOV X16, LR; BL __save_pK`)
+            # and strictly BEFORE the first epilogue `B __rest_pK` (so local tail helpers stay untouched).
+            in_safe = [False] * n_words
+            for _fn, s, e in self.functions:
+                si, ei = s // 4, e // 4
+                if si + 2 < ei and ws[si] == 0xAA1E03F0 and (si + 1) in fx_map and fx_map[si + 1].target.startswith("__save_p"):
+                    body_start = si + 2
+                    if body_start < ei and (ws[body_start] & 0xFFC003FF) == 0xD10003FF:
+                        body_start += 1
+                    body_end = ei
+                    for idx in range(body_start, ei):
+                        fx = fx_map.get(idx)
+                        if fx and fx.kind == "b" and fx.target.startswith("__rest_"):
+                            body_end = idx + 1  # extend to LAST epilogue B __rest_pK (skips local helpers after it)
+                    for idx in range(body_start, body_end):
+                        in_safe[idx] = True
+
+            def is_safe_insn(w: int) -> bool:
+                rd = w & 31
+                rn = (w >> 5) & 31
+                rm = (w >> 16) & 31
+                if rd == 30 or rn == 30:
+                    return False
+                if (w & 0x1F800000) == 0x12800000:  # MOVZ/MOVN/MOVK
+                    return rd != 31
+                if (w & 0x3F800000) == 0x11000000:  # ADD/SUB imm (S=0): Rn=SP ok, Rd=SP rejected
+                    return rd != 31
+                if (w & 0x3F800000) == 0x31000000:  # ADDS/SUBS imm (CMP/CMN)
+                    return True
+                if (w & 0x1F000000) == 0x0A000000:  # Logical shifted reg
+                    return rm != 30
+                if (w & 0x1F800000) == 0x12000000:  # Logical imm
+                    return ((w >> 29) & 3) == 3 or rd != 31
+                if (w & 0x1F200000) == 0x0B000000:  # ADD/SUB/ADDS/SUBS shifted reg
+                    return rm != 30
+                if (w & 0x1F800000) == 0x13000000:  # Bitfield (LSL/LSR/ASR/UBFX/SBFX/BFI)
+                    return True
+                if (w & 0x3F000000) == 0x39000000:  # Unsigned-offset LDR/STR (incl [SP, #imm])
+                    return True
+                if (w & 0x3F200C00) == 0x38200800:  # Register-offset LDR/STR
+                    return rm != 30
+                if (w & 0x3B200400) == 0x38000400:  # Post/Pre-index LDR/STR (non-SP)
+                    return rn != 31
+                if (w & 0x3F800000) == 0x29000000:  # Signed-offset LDP/STP (non-writeback, non-LR)
+                    return ((w >> 10) & 31) != 30
+                if (w & 0x1FE00000) == 0x1A800000:  # CSEL/CSINC/CSINV/CSNEG/CSET
+                    return rm != 30
+                if (w & 0x5FE00000) == 0x1AC00000:  # 2-source (UDIV/SDIV/LSLV/LSRV/ASRV/RORV)
+                    return rm != 30
+                if (w & 0x7FE00000) == 0x1B000000:  # 3-source (MADD/MSUB/MUL)
+                    return rm != 30 and ((w >> 10) & 31) != 30
+                if (w & 0x5FE00000) == 0x5AC00000:  # 1-source (REV/REV16/RBIT/CLZ)
+                    return True
+                if self.target == "linux" and w == 0xD4000001:  # Linux SVC #0
+                    return True
+                return False
+
+            tok: list[tuple | None] = [None] * n_words
+            for i in range(n_words):
+                fx = fx_map.get(i)
+                if fx is not None:
+                    if fx.kind == "adr" and fx.extra[0].num != 30:
+                        tok[i] = ("ADR", fx.extra[0], fx.target)
+                    elif fx.kind == "bl" and in_safe[i] and not fx.target.startswith("__save_"):
+                        tok[i] = ("BL", fx.target)
+                    elif fx.kind == "b" and not fx.target.startswith("."):
+                        tok[i] = ("B_GLOB", fx.target)
+                elif ws[i] == 0xD65F03C0:
+                    tok[i] = ("RET", None)
+                elif is_safe_insn(ws[i]):
+                    tok[i] = ("W", ws[i])
+                elif (ws[i] & 0xFFC003FF) == 0x910003FF:  # ADD SP, SP, #imm (only for B_GLOB tail-merge)
+                    tok[i] = ("ADD_SP", ws[i])
+
+            # replacements[start_idx] = (span_len, call_kind 'bl'|'b', stub_label)
+            replacements: dict[int, tuple[int, str, str]] = {}
+            used = [False] * n_words
+            # Each stub is (stub_label, tuple_of_tokens, tail_kind 'ret'|'b_target', tail_target)
+            stubs: list[tuple[str, tuple, str, str | None]] = []
+            # Suffix map for zero-cost tail sharing: (tokens, tail_kind, tail_target) -> label
+            suffix_map: dict[tuple, str] = {}
+            stub_counter = getattr(self, "_out_id", 0)
+
+            def register_stub(seq: tuple, tail_kind: str, tail_tgt: str | None) -> str:
+                nonlocal stub_counter
+                skey = (seq, tail_kind, tail_tgt)
+                if skey in suffix_map:
+                    return suffix_map[skey]
+                stub_counter += 1
+                lbl = f"__out_{stub_counter}"
+                stubs.append((lbl, seq, tail_kind, tail_tgt))
+                # Register ALL suffixes of this stub (offset j -> sub-label) for zero-byte tail sharing!
+                suffix_map[skey] = lbl
+                for j in range(1, len(seq)):
+                    sub_key = (seq[j:], tail_kind, tail_tgt)
+                    if sub_key not in suffix_map:
+                        suffix_map[sub_key] = f"{lbl}_s{j}"
+                return lbl
+
+            # Pass 0: Tail-merge (k insns + B global_target OR RET) -> single B stub (zero LR clobber!)
+            for k in range(6, 0, -1):
+                occs: dict[tuple, list[int]] = collections.defaultdict(list)
+                for i in range(n_words - k):
+                    t_end = tok[i + k]
+                    if t_end is None or t_end[0] not in ("B_GLOB", "RET") or used[i + k] or (i + k) in label_idxs:
+                        continue
+                    tkind = "b" if t_end[0] == "B_GLOB" else "ret"
+                    ttgt = t_end[1] if t_end[0] == "B_GLOB" else None
+                    allowed = ("W", "ADR", "ADD_SP") if t_end[0] == "B_GLOB" else ("W", "ADR")
+                    if all(tok[i + j] and tok[i + j][0] in allowed and not used[i + j] and (j == 0 or (i + j) not in label_idxs) for j in range(k)):
+                        occs[(tuple(tok[i : i + k]), tkind, ttgt)].append(i)
+                for (seq, tkind, tgt), idxs in sorted(occs.items(), key=lambda kv: -(len(kv[1]) * k - (k + 1))):
+                    nv = []
+                    for idx in idxs:
+                        if any(used[idx + j] for j in range(k + 1)):
+                            continue
+                        if not nv or idx >= nv[-1] + k + 1:
+                            nv.append(idx)
+                    skey = (seq, tkind, tgt)
+                    stub_cost = 0 if skey in suffix_map else (k + 1)
+                    if len(nv) * k > stub_cost:
+                        lbl = register_stub(seq, tkind, tgt)
+                        for idx in nv:
+                            for j in range(k + 1):
+                                used[idx + j] = True
+                            replacements[idx] = (k + 1, "b", lbl)
+
+            # Pass 1: Tail-call outlining (k pure/ADR insns + BL target) -> BL stub; stub = insns + B target
+            for k in range(8, 0, -1):
+                occs = collections.defaultdict(list)
+                for i in range(n_words - k):
+                    if not in_safe[i]:
+                        continue
+                    t_end = tok[i + k]
+                    if t_end is None or t_end[0] != "BL" or used[i + k] or (i + k) in label_idxs:
+                        continue
+                    if all(in_safe[i + j] and tok[i + j] and tok[i + j][0] in ("W", "ADR") and not used[i + j] and (j == 0 or (i + j) not in label_idxs) for j in range(k)):
+                        occs[(tuple(tok[i : i + k]), t_end[1])].append(i)
+                for (seq, tgt), idxs in sorted(occs.items(), key=lambda kv: -(len(kv[1]) * k - (k + 1))):
+                    nv = []
+                    for idx in idxs:
+                        if any(used[idx + j] for j in range(k + 1)):
+                            continue
+                        if not nv or idx >= nv[-1] + k + 1:
+                            nv.append(idx)
+                    skey = (seq, "b", tgt)
+                    stub_cost = 0 if skey in suffix_map else (k + 1)
+                    if len(nv) * k > stub_cost:
+                        lbl = register_stub(seq, "b", tgt)
+                        for idx in nv:
+                            for j in range(k + 1):
+                                used[idx + j] = True
+                            replacements[idx] = (k + 1, "bl", lbl)
+
+            # Pass 2: Pure/ADR sequence outlining (k insns -> BL stub; stub = insns + RET)
+            for k in range(12, 1, -1):
+                occs = collections.defaultdict(list)
+                for i in range(n_words - k):
+                    if not in_safe[i]:
+                        continue
+                    if all(in_safe[i + j] and tok[i + j] and tok[i + j][0] in ("W", "ADR") and not used[i + j] and (j == 0 or (i + j) not in label_idxs) for j in range(k)):
+                        occs[tuple(tok[i : i + k])].append(i)
+                for seq, idxs in sorted(occs.items(), key=lambda kv: -(len(kv[1]) * (k - 1) - (k + 1))):
+                    nv = []
+                    for idx in idxs:
+                        if any(used[idx + j] for j in range(k)):
+                            continue
+                        if not nv or idx >= nv[-1] + k:
+                            nv.append(idx)
+                    skey = (seq, "ret", None)
+                    stub_cost = 0 if skey in suffix_map else (k + 1)
+                    if len(nv) * (k - 1) > stub_cost:
+                        lbl = register_stub(seq, "ret", None)
+                        for idx in nv:
+                            for j in range(k):
+                                used[idx + j] = True
+                            replacements[idx] = (k, "bl", lbl)
+
+            if not replacements:
+                break
+            self._out_id = stub_counter
+
+            # Rebuild words, comments, fixups, text_labels, and functions cleanly via old_to_new map!
+            new_words: list[int] = []
+            new_fixups: list[Fixup] = []
+            new_comments: dict[int, str] = {}
+            old_to_new = [0] * (n_words + 1)
+            i = 0
+            while i < n_words:
+                old_to_new[i] = len(new_words)
+                if i in replacements:
+                    span, ckind, lbl = replacements[i]
+                    for j in range(1, span):
+                        old_to_new[i + j] = len(new_words)
+                    w_idx = len(new_words)
+                    new_words.append(0)
+                    new_fixups.append(Fixup(w_idx, ckind, lbl))
+                    i += span
+                else:
+                    w_idx = len(new_words)
+                    new_words.append(ws[i])
+                    if i in self.comments:
+                        new_comments[w_idx] = self.comments[i]
+                    if i in fx_map:
+                        fx = fx_map[i]
+                        new_fixups.append(Fixup(w_idx, fx.kind, fx.target, fx.extra))
+                    i += 1
+            old_to_new[n_words] = len(new_words)
+
+            self.words = new_words
+            self.fixups = new_fixups
+            self.comments = new_comments
+            self.text_labels = {k: old_to_new[v // 4] * 4 for k, v in self.text_labels.items()}
+            self.functions = [(fn, old_to_new[s // 4] * 4, old_to_new[e // 4] * 4) for fn, s, e in self.functions]
+
+            # Append outlined stubs cleanly at the end of `.text` (with suffix sub-labels!)
+            if stubs:
+                stub_start = self.pc
+                for lbl, seq, tail_kind, tail_tgt in stubs:
+                    self.text_labels[lbl] = self.pc
+                    for j, t in enumerate(seq):
+                        if j > 0:
+                            sub_lbl = f"{lbl}_s{j}"
+                            if sub_lbl in suffix_map.values():
+                                self.text_labels[sub_lbl] = self.pc
+                        if t[0] in ("W", "ADD_SP"):
+                            self.emit(t[1])
+                        elif t[0] == "ADR":
+                            w_idx = self.emit(0)
+                            self.fixups.append(Fixup(w_idx, "adr", t[2], (t[1],)))
+                    if tail_kind == "b":
+                        self.b(tail_tgt)
+                    else:
+                        self.ret()
+                self.functions.append((f"__outlined_p{_pass_iter}", stub_start, self.pc))
+
     def build(self, entry: str = "_start", include_sections: bool = True, include_symbols: bool = True) -> tuple[bytes, dict]:
         """Resolve all PC-relative fixups directly into raw 32-bit machine words and emit ELF64."""
         self._emit_save_restore_helpers()
+        self._outline_machine_code()
         text_size = len(self.words) * 4
         text_vaddr = BASE_VADDR + TEXT_OFFSET
         rodata_pad = ((TEXT_OFFSET + text_size + 15) & ~15) - (TEXT_OFFSET + text_size)
@@ -938,6 +1193,7 @@ class Program:
     def build_macho64(self, entry: str, dylibs: list[str]) -> tuple[bytes, dict]:
         """Resolve all fixups (including Mach-O __DATA __got ADRP) and emit native Apple Silicon Mach-O."""
         self._emit_save_restore_helpers()
+        self._outline_machine_code()
         text_size = len(self.words) * 4
         text_vaddr = MACHO_BASE + MACHO_TEXT_OFF
         rodata_off = ((MACHO_TEXT_OFF + text_size + 15) & ~15)

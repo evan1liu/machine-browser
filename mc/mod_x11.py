@@ -70,7 +70,7 @@ def emit_x11(p: Program, gui: bool = True) -> None:
         ".j{background:#064e3b;border:2px solid #34d399;padding:14px;margin:12px;width:1180px}"
         "h1{color:#38bdf8;font-size:32px}h2{color:#a78bfa;font-size:20px}"
         "</style></head><body><div class='h'><h1>AArch64 Pure Machine-Code Web Browser</h1>"
-        "<p>Static ELF64 from raw ARMv8-A machine code - zero libc/OpenSSL/Xlib.</p>"
+        "<p>Pure ARMv8-A ELF64 - zero libc/OpenSSL/Xlib/FreeType.</p>"
         "<form action='https://en.wikipedia.org/w/index.php'>"
         "<input type='text' name='search' placeholder='Search Wikipedia...'>"
         "<input type='submit' value='Search'></form></div><div class='r'>"
@@ -95,10 +95,10 @@ def emit_x11(p: Program, gui: bool = True) -> None:
     _comp = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
     home_html_z = _comp.compress(_home_html_raw) + _comp.flush()
     lbl_home_z  = p.rodata(home_html_z, align=4, name="about_home_deflate", dedup=False)
-    s_cert_hdr  = p.cstr("<style>h1{color:#34d399}</style><h1>TLS 1.3 Certificate</h1><pre>")
-    s_cert_ftr  = p.cstr("</pre><p>Press <b>r</b> to return.</p>")
-    s_err_html_1 = p.cstr("<html><head><title>Error</title></head><body><h1>Load Failed</h1><p><code>")
-    s_err_html_2 = p.cstr("</code></p><p><a href='http://example.com'>example.com</a></p></body></html>")
+    s_cert_hdr  = p.cstr("<h1 style='color:#34d399'>TLS 1.3 Cert</h1><pre>")
+    s_cert_ftr  = p.cstr("</pre><p>r=back</p>")
+    s_err_html_1 = p.cstr("<h1>Load Failed</h1><p><code>")
+    s_err_html_2 = p.cstr("</code></p>")
 
     # ==================================================================
     # navigate_to(url=X0, push_history=X1)
