@@ -116,7 +116,7 @@ def audit_disassembly() -> None:
 
 
 def run_all_test_suites() -> None:
-    print("\n=== [AUDIT 3/3] Running All 16 Stage & Hardening Verification Suites ===")
+    print("\n=== [AUDIT 3/3] Running All 18 Stage & Hardening Verification Suites ===")
     suites = [
         "tests/test_stage1_emitter.py",
         "tests/test_stage2_net.py",
@@ -134,6 +134,7 @@ def run_all_test_suites() -> None:
         "tests/test_stage5_forms_and_cert_fp.py",
         "tests/test_stage5_post_ddg_viewsrc.py",
         "tests/test_stage5_jpeg_tables_ux.py",
+        "tests/test_stage5_modern_css.py",
         "tests/test_fuzz_hardening.py",
     ]
     for s in suites:

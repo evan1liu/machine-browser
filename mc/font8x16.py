@@ -1,49 +1,94 @@
-"""Crisp 8x16 bitmap font generator (95 printable ASCII glyphs 32..126 -> 1,520 bytes .rodata)
-plus X11 evdev keycode -> ASCII lookup tables (256 bytes .rodata).
+"""Crisp proportional sans-serif 8x16 bitmap font generator (1,520 B glyphs + 95 B advance widths)
+plus X11 evdev keycode -> ASCII lookup tables (256 B).
 """
 
 from __future__ import annotations
 import os
 
-FONT_PATHS = [
+SANS_FONT_PATHS = [
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/truetype/freefont/FreeMono.ttf",
 ]
 
 
-def build_font8x16() -> bytes:
-    """Rasterize a razor-sharp 8x16 1-bit monochrome bitmap table for ASCII 32..126.
+def build_font8x16_with_adv() -> tuple[bytes, bytes]:
+    """Rasterize a clean proportional sans-serif 8x16 1-bit bitmap table + per-char advance widths.
 
-    Layout: glyph for ASCII c (32 <= c <= 126) is 16 bytes at offset (c - 32) * 16.
-    Each byte is 1 scanline (row 0 = top, row 15 = bottom), MSB (bit 7) = x=0, LSB (bit 0) = x=7.
-    Total size: 95 * 16 = 1,520 bytes in `.rodata` (zero runtime font dependencies!).
+    Layout:
+      - bitmap: 95 * 16 = 1,520 bytes (ASCII 32..126), MSB (bit 7) = x=0, LSB = x=7
+      - adv:    95 bytes, proportional advance width in pixels at 8px base size (3..8 px)
     """
     from PIL import Image, ImageDraw, ImageFont
 
-    font_path = next((fp for fp in FONT_PATHS if os.path.exists(fp)), None)
+    font_path = next((fp for fp in SANS_FONT_PATHS if os.path.exists(fp)), None)
     if font_path is None:
-        raise FileNotFoundError("No monospace TTF found to rasterize 8x16 bitmap table")
+        raise FileNotFoundError("No sans-serif TTF found to rasterize bitmap table")
 
-    font = ImageFont.truetype(font_path, 12)
+    font = ImageFont.truetype(font_path, 14)
     out = bytearray()
+    adv = bytearray()
 
     for code in range(32, 127):
         ch = chr(code)
-        img = Image.new("L", (8, 16), 0)
-        draw = ImageDraw.Draw(img)
-        # Render at (0, 0) with 12px so ascenders, underscores '_' and descenders g/q/y/p fit cleanly inside 8x16!
-        draw.text((0, 0), ch, fill=255, font=font)
-        # Crisp threshold so stems are 1-2px wide and never muddy
+        if ch == " ":
+            out.extend(b"\x00" * 16)
+            adv.append(4)
+            continue
+
+        # Render into 14x16 canvas, find tight ink bounds, crop/fit cleanly into 8x16!
+        canvas = Image.new("L", (14, 16), 0)
+        draw = ImageDraw.Draw(canvas)
+        draw.text((1, 0), ch, fill=255, font=font)
+
+        min_x, max_x = 14, -1
         for y in range(16):
-            row_bits = 0
-            for x in range(8):
-                if img.getpixel((x, y)) >= 92:
-                    row_bits |= 1 << (7 - x)
-            out.append(row_bits)
+            for x in range(14):
+                if canvas.getpixel((x, y)) >= 76:
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+
+        if max_x < min_x:
+            out.extend(b"\x00" * 16)
+            adv.append(4)
+            continue
+
+        ink_w = max_x - min_x + 1
+        # If wider than 8px (e.g. 'W', 'M', '@'), horizontally scale down cleanly to 8px
+        if ink_w > 8:
+            cropped = canvas.crop((min_x, 0, max_x + 1, 16)).resize((8, 16), Image.Resampling.BILINEAR)
+            for y in range(16):
+                row_bits = 0
+                for x in range(8):
+                    if cropped.getpixel((x, y)) >= 72:
+                        row_bits |= 1 << (7 - x)
+                out.append(row_bits)
+            adv.append(8)
+        else:
+            # Left-align glyph at x=0 with clean 1px right sidebearing!
+            shift = min_x
+            for y in range(16):
+                row_bits = 0
+                for x in range(8):
+                    sx = x + shift
+                    if sx < 14 and canvas.getpixel((sx, y)) >= 76:
+                        row_bits |= 1 << (7 - x)
+                out.append(row_bits)
+            # Advance = ink_w + 1 (clamped to 3..8 px)
+            w = min(8, max(3, ink_w + 1))
+            adv.append(w)
 
     assert len(out) == 95 * 16
-    return bytes(out)
+    assert len(adv) == 95
+    return bytes(out), bytes(adv)
+
+
+def build_font8x16() -> bytes:
+    """Backward-compatible wrapper returning just the 1,520-byte glyph bitmap."""
+    return build_font8x16_with_adv()[0]
 
 
 def build_x11_keymaps() -> tuple[bytes, bytes]:
@@ -69,14 +114,3 @@ def build_x11_keymaps() -> tuple[bytes, bytes]:
         normal[kc] = ord(lo)
         shifted[kc] = ord(hi)
     return bytes(normal), bytes(shifted)
-
-
-if __name__ == "__main__":
-    data = build_font8x16()
-    print(f"Generated 8x16 bitmap font: {len(data)} bytes")
-    for ch in "Ag0/a&:H":
-        off = (ord(ch) - 32) * 16
-        print(f"--- '{ch}' ---")
-        for r in range(16):
-            b = data[off + r]
-            print("".join("#" if (b & (1 << (7 - c))) else "." for c in range(8)))

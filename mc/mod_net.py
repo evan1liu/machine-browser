@@ -34,6 +34,13 @@ from .state import (
 def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
     """Emit all networking, DNS, URL, and HTTP/1.1 machine-code routines."""
 
+    is_mac   = (p.target == "darwin")
+    c_fdcwd  = -2 if is_mac else AT_FDCWD
+    c_sol    = 0xFFFF if is_mac else SOL_SOCKET
+    c_rcvto  = 0x1006 if is_mac else SO_RCVTIMEO
+    c_sndto  = 0x1005 if is_mac else SO_SNDTIMEO
+    c_sa_af  = 0x0210 if is_mac else AF_INET
+
     s_resolv      = p.cstr("/etc/resolv.conf")
     s_nameserver  = p.cstr("nameserver")
     s_localhost   = p.cstr("localhost")
@@ -44,12 +51,9 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
     s_get         = p.cstr("GET ")
     s_post        = p.cstr("POST ")
     s_http11      = p.cstr(" HTTP/1.1\r\nHost: ")
-    enc_hdr       = "Accept-Encoding: gzip, identity\r\n" if has_gzip else "Accept-Encoding: identity\r\n"
+    enc_hdr       = "Accept-Encoding: gzip\r\n" if has_gzip else ""
     s_req_mid     = p.cstr(
-        "\r\nUser-Agent: AArch64-MachineBrowser/1.0 (Linux aarch64; PureMachineCode)\r\n"
-        "Accept: text/html,text/plain,*/*\r\n"
-        + enc_hdr +
-        "Connection: close\r\n"
+        "\r\nUser-Agent: MachineBrowser/1.0\r\nAccept: */*\r\n" + enc_hdr + "Connection: close\r\n"
     )
     s_post_hdr    = p.cstr("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ")
     s_crlf2       = p.cstr("\r\n\r\n")
@@ -152,7 +156,7 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.ldr(X20, STATE, ST_PTR_SCRATCH)
 
         # openat(AT_FDCWD, "/etc/resolv.conf", O_RDONLY, 0)
-        p.mov_imm(X0, AT_FDCWD)
+        p.mov_imm(X0, c_fdcwd)
         p.adr(X1, s_resolv)
         p.mov_imm(X2, O_RDONLY)
         p.mov_imm(X3, 0)
@@ -247,17 +251,10 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.orr_imm(W22, W22, 1)         # non-zero txid
 
         # Build 12-byte DNS header
-        p.lsr_imm(W1, W22, 8)
-        p.strb(W1, X21, 0)             # txid hi
-        p.strb(W22, X21, 1)            # txid lo
-        p.mov_imm(W1, 0x01)            # flags hi: RD=1
-        p.strb(W1, X21, 2)
-        p.strb(WZR, X21, 3)            # flags lo
-        p.strb(WZR, X21, 4)
-        p.strb(W1, X21, 5)             # qdcount = 1
-        p.strh(WZR, X21, 6)            # ancount = 0
-        p.strh(WZR, X21, 8)            # nscount = 0
-        p.strh(WZR, X21, 10)           # arcount = 0
+        p.rev16(W1, W22); p.strh(W1, X21, 0)         # txid (be16)
+        p.mov_imm(W1, 0x0001); p.strh(W1, X21, 2)    # flags: RD=1
+        p.mov_imm(W1, 0x0100); p.strh(W1, X21, 4)    # qdcount = 1 (be16)
+        p.strh(WZR, X21, 6); p.str(WZR, X21, 8)      # an/ns/ar = 0
 
         # Encode QNAME labels starting at X23 = X21 + 12
         p.add_imm(X23, X21, 12)
@@ -310,14 +307,14 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.str(X0, SP, 0)
         p.str(XZR, SP, 8)
         p.mov(X0, X19)
-        p.mov_imm(X1, SOL_SOCKET)
-        p.mov_imm(X2, SO_RCVTIMEO)
+        p.mov_imm(X1, c_sol)
+        p.mov_imm(X2, c_rcvto)
         p.mov(X3, SP)
         p.mov_imm(X4, 16)
         p.syscall(SYS_setsockopt)
 
         # sockaddr_in at [SP, #16..31]
-        p.mov_imm(W0, AF_INET)
+        p.mov_imm(W0, c_sa_af)
         p.strh(W0, SP, 16)
         p.mov_imm(W0, 0x3500)          # htons(53)
         p.strh(W0, SP, 18)
@@ -354,20 +351,10 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.blt(".fail_early")
         p.add(X10, X23, X24)           # X10 = resp_end
 
-        # Verify txid
-        p.ldrb(W1, X23, 0)
-        p.ldrb(W2, X23, 1)
-        p.orr(W1, W2, W1, "lsl", 8)
-        p.cmp(W1, W22)
-        p.bne(".fail_early")
-
-        # qdcount (X11), ancount (X12)
-        p.ldrb(W1, X23, 4)
-        p.ldrb(W2, X23, 5)
-        p.orr(W11, W2, W1, "lsl", 8)
-        p.ldrb(W1, X23, 6)
-        p.ldrb(W2, X23, 7)
-        p.orr(W12, W2, W1, "lsl", 8)
+        # Verify txid & extract qdcount (X11), ancount (X12)
+        p.ldrh(W1, X23, 0); p.rev16(W1, W1); p.cmp(W1, W22); p.bne(".fail_early")
+        p.ldrh(W11, X23, 4); p.rev16(W11, W11)
+        p.ldrh(W12, X23, 6); p.rev16(W12, W12)
         p.cbz(W12, ".fail_early")
 
         p.add_imm(X9, X23, 12)         # X9 = cursor
@@ -375,92 +362,51 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         # Skip qdcount questions
         p.label(".skip_q")
         p.cbz(X11, ".parse_ans")
-        p.label(".skip_qname")
-        p.cmp(X9, X10)
-        p.bhs(".fail_early")
-        p.ldrb_post(W1, X9, 1)
-        p.cbz(W1, ".skip_q_end")
-        p.and_imm(W2, W1, 0xC0)
-        p.cmp_imm(W2, 0xC0)
-        p.bne(".skip_q_lbl")
-        p.add_imm(X9, X9, 1)           # compression pointer takes 2 bytes total
-        p.b(".skip_q_end")
-        p.label(".skip_q_lbl")
-        p.add(X9, X9, X1)
-        p.b(".skip_qname")
-        p.label(".skip_q_end")
+        p.bl("_dns_skip_name"); p.cbz(X9, ".fail_early")
         p.add_imm(X9, X9, 4)           # skip QTYPE + QCLASS
-        p.sub_imm(X11, X11, 1)
-        p.b(".skip_q")
+        p.sub_imm(X11, X11, 1); p.b(".skip_q")
 
         # Parse ancount answer RRs
         p.label(".parse_ans")
         p.cbz(X12, ".fail_early")
-        # Skip RR NAME
-        p.label(".skip_aname")
-        p.cmp(X9, X10)
-        p.bhs(".fail_early")
-        p.ldrb_post(W1, X9, 1)
-        p.cbz(W1, ".aname_done")
-        p.and_imm(W2, W1, 0xC0)
-        p.cmp_imm(W2, 0xC0)
-        p.bne(".aname_lbl")
-        p.add_imm(X9, X9, 1)
-        p.b(".aname_done")
-        p.label(".aname_lbl")
-        p.add(X9, X9, X1)
-        p.b(".skip_aname")
-
-        p.label(".aname_done")
+        p.bl("_dns_skip_name"); p.cbz(X9, ".fail_early")
         # Need 10 bytes: type(2), class(2), ttl(4), rdlen(2)
-        p.add_imm(X1, X9, 10)
-        p.cmp(X1, X10)
-        p.bhi(".fail_early")
-        p.ldrb(W1, X9, 0)
-        p.ldrb(W2, X9, 1)
-        p.orr(W3, W2, W1, "lsl", 8)    # W3 = rtype
-        p.ldrb(W1, X9, 2)
-        p.ldrb(W2, X9, 3)
-        p.orr(W4, W2, W1, "lsl", 8)    # W4 = rclass
-        p.ldrb(W1, X9, 8)
-        p.ldrb(W2, X9, 9)
-        p.orr(W5, W2, W1, "lsl", 8)    # W5 = rdlen
+        p.add_imm(X1, X9, 10); p.cmp(X1, X10); p.bhi(".fail_early")
+        p.ldrh(W3, X9, 0); p.rev16(W3, W3)       # rtype
+        p.ldrh(W4, X9, 2); p.rev16(W4, W4)       # rclass
+        p.ldrh(W5, X9, 8); p.rev16(W5, W5)       # rdlen
         p.add_imm(X9, X9, 10)
 
-        p.add(X1, X9, X5)
-        p.cmp(X1, X10)
-        p.bhi(".fail_early")
-
-        # Check rtype==1 (A), rclass==1 (IN), rdlen==4
-        p.cmp_imm(W3, 1)
-        p.bne(".next_ans")
-        p.cmp_imm(W4, 1)
-        p.bne(".next_ans")
-        p.cmp_imm(W5, 4)
-        p.bne(".next_ans")
-
-        # Load 4 bytes as little-endian u32 (network byte order IPv4!)
-        p.ldrb(W0, X9, 0)
-        p.ldrb(W1, X9, 1)
-        p.ldrb(W2, X9, 2)
-        p.ldrb(W3, X9, 3)
-        p.orr(W0, W0, W1, "lsl", 8)
-        p.orr(W0, W0, W2, "lsl", 16)
-        p.orr(W0, W0, W3, "lsl", 24)
+        p.add(X1, X9, X5); p.cmp(X1, X10); p.bhi(".fail_early")
+        p.cmp_imm(W3, 1); p.bne(".next_ans")
+        p.cmp_imm(W4, 1); p.bne(".next_ans")
+        p.cmp_imm(W5, 4); p.bne(".next_ans")
+        p.ldr(W0, X9, 0)               # unaligned 4-byte IPv4 load (network byte order)
         p.b(".ret_ok")
 
         p.label(".next_ans")
-        p.add(X9, X9, X5)
-        p.sub_imm(X12, X12, 1)
-        p.b(".parse_ans")
+        p.add(X9, X9, X5); p.sub_imm(X12, X12, 1); p.b(".parse_ans")
 
         p.label(".fail_close")
-        p.mov(X0, X19)
-        p.syscall(SYS_close)
+        p.mov(X0, X19); p.syscall(SYS_close)
         p.label(".fail_early")
         p.mov_imm(X0, 0)
         p.label(".ret_ok")
         p.epilogue([X19, X20, X21, X22, X23, X24], stack_bytes=64)
+
+    # Tiny leaf helper: skip DNS QNAME/RRNAME at X9 (< X10); sets X9=0 on bounds error
+    with p.func("_dns_skip_name"):
+        p.label(".lp")
+        p.cmp(X9, X10); p.bhs(".err")
+        p.ldrb_post(W1, X9, 1); p.cbz(W1, ".ok")
+        p.and_imm(W2, W1, 0xC0); p.cmp_imm(W2, 0xC0); p.bne(".lbl")
+        p.add_imm(X9, X9, 1); p.ret()
+        p.label(".lbl")
+        p.add(X9, X9, X1); p.b(".lp")
+        p.label(".err")
+        p.mov_imm(X9, 0)
+        p.label(".ok")
+        p.ret()
 
     # ------------------------------------------------------------------
     # dns_resolve(host=X0) -> X0: u32 IPv4 (network byte order) or 0
@@ -529,20 +475,9 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
 
         # Skip leading whitespace
         p.label(".skip_ws")
-        p.ldrb(W0, X19, 0)
-        p.cmp_imm(W0, ord(" "))
-        p.beq(".ws_inc")
-        p.cmp_imm(W0, ord("\t"))
-        p.beq(".ws_inc")
-        p.cmp_imm(W0, ord("\r"))
-        p.beq(".ws_inc")
-        p.cmp_imm(W0, ord("\n"))
-        p.bne(".ws_done")
-        p.label(".ws_inc")
-        p.add_imm(X19, X19, 1)
-        p.b(".skip_ws")
+        p.ldrb(W0, X19, 0); p.cbz(W0, ".err"); p.cmp_imm(W0, ord(" ")); p.bhi(".ws_done")
+        p.add_imm(X19, X19, 1); p.b(".skip_ws")
         p.label(".ws_done")
-        p.cbz(W0, ".err")
 
         # Check schemes: https://, http://, file://
         p.mov(X0, X19)
@@ -911,21 +846,25 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.str(X0, SP, 0)
         p.str(XZR, SP, 8)
         p.mov(X0, X21)
-        p.mov_imm(X1, SOL_SOCKET)
-        p.mov_imm(X2, SO_RCVTIMEO)
+        p.mov_imm(X1, c_sol)
+        p.mov_imm(X2, c_rcvto)
         p.mov(X3, SP)
         p.mov_imm(X4, 16)
         p.syscall(SYS_setsockopt)
 
         p.mov(X0, X21)
-        p.mov_imm(X1, SOL_SOCKET)
-        p.mov_imm(X2, SO_SNDTIMEO)
+        p.mov_imm(X1, c_sol)
+        p.mov_imm(X2, c_sndto)
         p.mov(X3, SP)
         p.mov_imm(X4, 16)
         p.syscall(SYS_setsockopt)
+        if is_mac:
+            p.mov_imm(W0, 1); p.str(W0, SP, 12)
+            p.mov(X0, X21); p.mov_imm(X1, c_sol); p.mov_imm(X2, 0x1022)
+            p.add_imm(X3, SP, 12); p.mov_imm(X4, 4); p.syscall(SYS_setsockopt)
 
         # sockaddr_in at [SP, #16..31]
-        p.mov_imm(W0, AF_INET)
+        p.mov_imm(W0, c_sa_af)
         p.strh(W0, SP, 16)
         p.rev16(W1, W20)               # htons(port)
         p.strh(W1, SP, 18)
@@ -950,49 +889,21 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.epilogue([X19, X20, X21], stack_bytes=48)
 
     # ------------------------------------------------------------------
-    # net_send_all(buf=X0, len=X1) -> X0: bytes or <0
+    # net_send_all(buf=X0, len=X1) -> X0: bytes or <0 (zero-overhead tail dispatch!)
     # ------------------------------------------------------------------
     with p.func("net_send_all"):
-        p.prologue([X19, X20])
-        p.mov(X19, X0)
-        p.mov(X20, X1)
-        p.ldr(X2, STATE, ST_NET_IS_TLS)
-        p.cbnz(X2, ".do_tls")
-        p.ldr(X0, STATE, ST_NET_FD)
-        p.mov(X1, X19)
-        p.mov(X2, X20)
-        p.bl("write_all")
-        p.b(".done")
-        p.label(".do_tls")
-        p.mov(X0, X19)
-        p.mov(X1, X20)
-        p.bl("tls_send")
-        p.label(".done")
-        p.epilogue([X19, X20])
+        p.ldr(X2, STATE, ST_NET_IS_TLS); p.cbnz(X2, "tls_send")
+        p.mov(X2, X1); p.mov(X1, X0); p.ldr(X0, STATE, ST_NET_FD); p.b("write_all")
 
     # ------------------------------------------------------------------
     # net_recv_some(buf=X0, max_len=X1) -> X0: >0 bytes, 0=EOF, <0=err
     # ------------------------------------------------------------------
     with p.func("net_recv_some"):
-        p.prologue([X19, X20])
-        p.mov(X19, X0)
-        p.mov(X20, X1)
-        p.ldr(X2, STATE, ST_NET_IS_TLS)
-        p.cbnz(X2, ".do_tls")
+        p.ldr(X2, STATE, ST_NET_IS_TLS); p.cbnz(X2, "tls_recv")
+        p.mov(X9, X0); p.mov(X10, X1)
         p.label(".rloop")
-        p.ldr(X0, STATE, ST_NET_FD)
-        p.mov(X1, X19)
-        p.mov(X2, X20)
-        p.syscall(SYS_read)
-        p.cmp_imm(X0, -4)              # EINTR
-        p.beq(".rloop")
-        p.b(".done")
-        p.label(".do_tls")
-        p.mov(X0, X19)
-        p.mov(X1, X20)
-        p.bl("tls_recv")
-        p.label(".done")
-        p.epilogue([X19, X20])
+        p.ldr(X0, STATE, ST_NET_FD); p.mov(X1, X9); p.mov(X2, X10); p.syscall(SYS_read)
+        p.cmp_imm(X0, -4); p.beq(".rloop"); p.ret()
 
     # ------------------------------------------------------------------
     # dechunk_body(src=X0, src_len=X1, dst=X2, dst_cap=X3) -> X0: decoded len
@@ -1063,40 +974,34 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.sub(X0, X22, X21)
         p.epilogue([X19, X20, X21, X22, X23, X24])
 
+    with p.func("_hdr_has_ci"):
+        p.prologue([X19, X20, X21, X22])
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2); p.mov(X22, X3)
+        p.label(".lp")
+        p.add(X1, X19, X22); p.cmp(X1, X20); p.bhi(".no")
+        p.mov(X0, X19); p.mov(X1, X21); p.mov(X2, X22); p.bl("memcasecmp")
+        p.cbz(X0, ".yes"); p.add_imm(X19, X19, 1); p.b(".lp")
+        p.label(".yes")
+        p.mov_imm(X0, 1); p.b(".dn")
+        p.label(".no")
+        p.mov_imm(X0, 0)
+        p.label(".dn")
+        p.epilogue([X19, X20, X21, X22])
+
     # ------------------------------------------------------------------
     # find_crlfcrlf(buf=X0, len=X1) -> X0: offset of body start (after \r\n\r\n), or -1
     # ------------------------------------------------------------------
     with p.func("find_crlfcrlf"):
-        p.cmp_imm(X1, 4)
-        p.blo(".not_found")
-        p.mov_imm(X2, 0)
-        p.sub_imm(X3, X1, 3)
-        p.label(".loop")
-        p.cmp(X2, X3)
-        p.bhs(".not_found")
-        p.ldrb_reg(W4, X0, X2)
-        p.cmp_imm(W4, 13)
-        p.bne(".next")
-        p.add_imm(X5, X2, 1)
-        p.ldrb_reg(W4, X0, X5)
-        p.cmp_imm(W4, 10)
-        p.bne(".next")
-        p.add_imm(X5, X2, 2)
-        p.ldrb_reg(W4, X0, X5)
-        p.cmp_imm(W4, 13)
-        p.bne(".next")
-        p.add_imm(X5, X2, 3)
-        p.ldrb_reg(W4, X0, X5)
-        p.cmp_imm(W4, 10)
-        p.bne(".next")
-        p.add_imm(X0, X2, 4)
-        p.ret()
-        p.label(".next")
-        p.add_imm(X2, X2, 1)
-        p.b(".loop")
-        p.label(".not_found")
-        p.mov_imm(X0, -1)
-        p.ret()
+        p.cmp_imm(X1, 4); p.blo(".nf")
+        p.mov_imm(X2, 0); p.sub_imm(X3, X1, 3); p.mov_imm(W5, 0x0A0D0A0D)
+        p.label(".lp")
+        p.cmp(X2, X3); p.bhs(".nf")
+        p.ldr_reg(W4, X0, X2); p.cmp(W4, W5); p.beq(".hit")
+        p.add_imm(X2, X2, 1); p.b(".lp")
+        p.label(".hit")
+        p.add_imm(X0, X2, 4); p.ret()
+        p.label(".nf")
+        p.mov_imm(X0, -1); p.ret()
 
     # ------------------------------------------------------------------
     # http_fetch(url=X0) -> X0: HTTP status code (e.g. 200) or <0 on error
@@ -1134,7 +1039,7 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
         p.cmp_imm(X0, 2)
         p.bne(".net_fetch")
 
-        p.mov_imm(X0, AT_FDCWD)
+        p.mov_imm(X0, c_fdcwd)
         p.ldr(X1, STATE, ST_PTR_PATH)
         p.mov_imm(X2, O_RDONLY)
         p.mov_imm(X3, 0)
@@ -1423,126 +1328,50 @@ def emit_net(p: Program, has_tls: bool = False, has_gzip: bool = False) -> None:
 
         # Check Transfer-Encoding: chunked
         p.label(".chk_te")
-        p.mov(X0, X25)
-        p.adr(X1, s_te_hdr)
-        p.mov_imm(X2, 18)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".chk_cenc")
-        # Search for "chunked" between X25+18 and X24
-        p.add_imm(X19, X25, 18)
-        p.label(".te_scan")
-        p.add_imm(X1, X19, 7)
-        p.cmp(X1, X24)
-        p.bhi(".hdr_next")
-        p.mov(X0, X19)
-        p.adr(X1, s_chunked)
-        p.mov_imm(X2, 7)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".te_adv")
-        p.mov_imm(X0, 1)
-        p.str(X0, STATE, ST_HTTP_CHUNKED)
-        p.b(".hdr_next")
-        p.label(".te_adv")
-        p.add_imm(X19, X19, 1)
-        p.b(".te_scan")
+        p.mov(X0, X25); p.adr(X1, s_te_hdr); p.mov_imm(X2, 18); p.bl("memcasecmp"); p.cbnz(X0, ".chk_cenc")
+        p.add_imm(X0, X25, 18); p.mov(X1, X24); p.adr(X2, s_chunked); p.mov_imm(X3, 7)
+        p.bl("_hdr_has_ci"); p.cbz(X0, ".hdr_next")
+        p.str(X0, STATE, ST_HTTP_CHUNKED); p.b(".hdr_next")
 
         # Check Content-Encoding: gzip
         p.label(".chk_cenc")
-        p.mov(X0, X25)
-        p.adr(X1, s_cenc_hdr)
-        p.mov_imm(X2, 17)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".chk_loc")
-        p.add_imm(X19, X25, 17)
-        p.label(".ce_scan")
-        p.add_imm(X1, X19, 4)
-        p.cmp(X1, X24)
-        p.bhi(".hdr_next")
-        p.mov(X0, X19)
-        p.adr(X1, s_gzip)
-        p.mov_imm(X2, 4)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".ce_adv")
-        p.mov_imm(X0, 1)
-        p.str(X0, STATE, ST_HTTP_GZIP)
-        p.b(".hdr_next")
-        p.label(".ce_adv")
-        p.add_imm(X19, X19, 1)
-        p.b(".ce_scan")
+        p.mov(X0, X25); p.adr(X1, s_cenc_hdr); p.mov_imm(X2, 17); p.bl("memcasecmp"); p.cbnz(X0, ".chk_loc")
+        p.add_imm(X0, X25, 17); p.mov(X1, X24); p.adr(X2, s_gzip); p.mov_imm(X3, 4)
+        p.bl("_hdr_has_ci"); p.cbz(X0, ".hdr_next")
+        p.str(X0, STATE, ST_HTTP_GZIP); p.b(".hdr_next")
 
         # Check Location:
         p.label(".chk_loc")
-        p.mov(X0, X25)
-        p.adr(X1, s_loc_hdr)
-        p.mov_imm(X2, 9)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".chk_ct")
+        p.mov(X0, X25); p.adr(X1, s_loc_hdr); p.mov_imm(X2, 9); p.bl("memcasecmp"); p.cbnz(X0, ".chk_ct")
         p.add_imm(X19, X25, 9)
         p.label(".loc_ws")
-        p.cmp(X19, X24)
-        p.bhs(".hdr_next")
-        p.ldrb(W0, X19, 0)
-        p.cmp_imm(W0, ord(" "))
-        p.beq(".loc_wsa")
-        p.cmp_imm(W0, ord("\t"))
-        p.bne(".loc_copy")
-        p.label(".loc_wsa")
-        p.add_imm(X19, X19, 1)
-        p.b(".loc_ws")
+        p.cmp(X19, X24); p.bhs(".hdr_next")
+        p.ldrb(W0, X19, 0); p.cmp_imm(W0, ord(" ")); p.bhi(".loc_copy")
+        p.add_imm(X19, X19, 1); p.b(".loc_ws")
         p.label(".loc_copy")
-        p.ldr(X22, STATE, ST_PTR_SCRATCH)
-        p.add_imm(X22, X22, 4096)
-        p.mov_imm(X3, 0)
+        p.ldr(X22, STATE, ST_PTR_SCRATCH); p.add_imm(X22, X22, 4096); p.mov_imm(X3, 0)
         p.label(".loc_cloop")
-        p.cmp(X19, X24)
-        p.bhs(".loc_term")
-        p.ldrb_post(W0, X19, 1)
-        p.cmp_imm(W0, 13)
-        p.beq(".loc_term")
-        p.cmp_imm(W0, 10)
-        p.beq(".loc_term")
-        p.cmp_imm(X3, 2000)
-        p.bhs(".loc_term")
-        p.strb_post(W0, X22, 1)
-        p.add_imm(X3, X3, 1)
-        p.b(".loc_cloop")
+        p.cmp(X19, X24); p.bhs(".loc_term")
+        p.ldrb_post(W0, X19, 1); p.cmp_imm(W0, 13); p.bls(".loc_term")
+        p.cmp_imm(X3, 2000); p.bhs(".loc_term")
+        p.strb_post(W0, X22, 1); p.add_imm(X3, X3, 1); p.b(".loc_cloop")
         p.label(".loc_term")
-        p.strb(WZR, X22, 0)
-        p.b(".hdr_next")
+        p.strb(WZR, X22, 0); p.b(".hdr_next")
 
         # Check Content-Type:
         p.label(".chk_ct")
-        p.mov(X0, X25)
-        p.adr(X1, s_ctype_hdr)
-        p.mov_imm(X2, 13)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".hdr_next")
+        p.mov(X0, X25); p.adr(X1, s_ctype_hdr); p.mov_imm(X2, 13); p.bl("memcasecmp"); p.cbnz(X0, ".hdr_next")
         p.add_imm(X19, X25, 13)
         p.label(".ct_ws")
-        p.cmp(X19, X24)
-        p.bhs(".hdr_next")
-        p.ldrb(W0, X19, 0)
-        p.cmp_imm(W0, ord(" "))
-        p.bne(".ct_chk")
-        p.add_imm(X19, X19, 1)
-        p.b(".ct_ws")
+        p.cmp(X19, X24); p.bhs(".hdr_next")
+        p.ldrb(W0, X19, 0); p.cmp_imm(W0, ord(" ")); p.bne(".ct_chk")
+        p.add_imm(X19, X19, 1); p.b(".ct_ws")
         p.label(".ct_chk")
-        p.mov(X0, X19)
-        p.adr(X1, s_text_plain)
-        p.mov_imm(X2, 10)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".ct_img")
-        p.mov_imm(X0, 1)
-        p.str(X0, STATE, ST_CONTENT_TYPE)
-        p.b(".hdr_next")
+        p.mov(X0, X19); p.adr(X1, s_text_plain); p.mov_imm(X2, 10); p.bl("memcasecmp"); p.cbnz(X0, ".ct_img")
+        p.mov_imm(X0, 1); p.str(X0, STATE, ST_CONTENT_TYPE); p.b(".hdr_next")
         p.label(".ct_img")
-        p.mov(X0, X19)
-        p.adr(X1, s_image_pfx)
-        p.mov_imm(X2, 6)
-        p.bl("memcasecmp")
-        p.cbnz(X0, ".hdr_next")
-        p.mov_imm(X0, 2)
-        p.str(X0, STATE, ST_CONTENT_TYPE)
+        p.mov(X0, X19); p.adr(X1, s_image_pfx); p.mov_imm(X2, 6); p.bl("memcasecmp"); p.cbnz(X0, ".hdr_next")
+        p.mov_imm(X0, 2); p.str(X0, STATE, ST_CONTENT_TYPE)
 
         p.label(".hdr_next")
         p.add_imm(X25, X24, 1)

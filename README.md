@@ -2,14 +2,20 @@
 
 A real, working, graphical, TLS 1.3-capable web browser constructed **completely in raw 32-bit AArch64 (ARMv8-A) binary machine code** and hand-crafted static ELF64 headers — **ZERO** C/Rust/Go/Python runtime, **ZERO** `libc`, **ZERO** `gcc`/`clang`/`ld`/`as`/`nasm`, **ZERO** OpenSSL, **ZERO** libpng/zlib, **ZERO** Xlib/GTK/SDL, and **ZERO** dynamic shared libraries.
 
-- **Binary Size:** **`65,496 bytes` (`63.96 KB`)** including full `.symtab`/`.strtab` for `objdump -d` (**`59,020 bytes` / `57.6 KB`** stripped)
-- **Machine Code:** **`12,393`** hand-encoded 32-bit ARMv8-A instructions across **`130`** functions (`49,572 B` `.text`, `9,308 B` `.rodata`)
-- **Dependencies:** **`0`** shared libraries (`readelf -d browser` -> no dynamic section; `ldd browser` -> not a dynamic executable; single W^X `R E` `PT_LOAD` segment)
-- **Syscalls:** 100% raw Linux AArch64 `svc #0` (`0xD4000001`) syscalls (`mmap`, `openat`, `read`, `write`, `close`, `socket`, `connect`, `sendto`, `recvfrom`, `setsockopt`, `clock_gettime`, `getrandom`, `rt_sigaction`, `exit_group`)
+- **Linux ELF64 (`./browser`):** **`65,488 bytes` (`63.95 KB`, `< 64 KB`)**, **`14,377`** hand-encoded ARMv8-A instructions, **`0`** shared libraries, raw Linux `svc #0` + raw X11R6 wire protocol!
+- **macOS Apple Silicon Mach-O (`./browser-macos` / `MachineBrowser.app`):** **`98,608 bytes` (`96.3 KB`, 16 KB Apple Silicon page-aligned)**, **`14,633`** hand-encoded ARMv8-A instructions, raw Darwin `svc #0x80` syscalls + direct `objc_msgSend` / `CoreGraphics` native macOS `NSWindow` (`CALayer` + `CGImage` 0x2006 zero-copy blit, trackpad scroll, `Cmd+L`/`Cmd+F`/`Cmd+V`/`Cmd+Q`) — ZERO `clang`, ZERO `ld`, ZERO `Swift`, ZERO `WebKit`!
 
 ---
 
-## Visual Proof (Live Native Execution on `aarch64` Linux + Raw X11R6)
+## Visual Proof (Live Native Execution on Apple Silicon macOS & `aarch64` Linux)
+
+| Live Modern CSS3 + Flexbox + Smooth Typography (`https://agenticaiuw.com/`, `65,488 B` ELF64) | Native Apple Silicon macOS App (`MachineBrowser.app`, Live Scrolled Card + Rounded PNG, `0ms ren`) |
+|---|---|
+| ![Modern CSS3 Hero](screenshots/stage5p_club_hero.png) | ![macOS Native Club Card](screenshots/macos_native_club_hive.png) |
+
+| Native Apple Silicon macOS App (`MachineBrowser.app`, Live HTTPS Wikipedia, `0ms ren`) | Live HTTPS Wikimedia Baseline 4:2:0 JPEG ARM Silicon Photo + Aligned Table (`64,256 B` ELF64) |
+|---|---|
+| ![macOS Native Window](screenshots/macos_native_window_wiki.png) | ![Live JPEG ARM Die](screenshots/stage5m_https_jpeg_arm_die.png) |
 
 | Built-in `about:home` (3-Column CSS Flexbox + Recursive JS + Live Search Form) | Live HTTPS Wikipedia AArch64 over `TLS_AES_128_GCM_SHA256` (`0x1301`) + Wikimedia PNG |
 |---|---|
@@ -60,14 +66,14 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
    - **ASN.1 DER X.509 leaf certificate parser:** extracts Issuer CN, Subject CN, walks all SubjectAltName `dNSName` entries, performs **RFC 6125 exact & single-label wildcard hostname verification**, and computes the **exact SHA-256 certificate fingerprint** (verified BIT-FOR-BIT against `openssl s_client`)!
 4. **Pure AArch64 Compression & Inline Image Engine (`mc/mod_img.py`):**
    - Base64 decoder, full **RFC 1951 DEFLATE Inflate** (stored, fixed Huffman, dynamic Huffman + LZ77 sliding window), **RFC 1952 GZIP** (`FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`).
-   - Full **PNG decoder** (`IHDR`, `PLTE`, multi-`IDAT`, all 5 scanline filters `None`/`Sub`/`Up`/`Average`/`Paeth`, ColorTypes 0/2/3/4/6 with RGBA alpha-blending onto page background), **24/32-bit BMP decoder**, plus live remote `http://`/`https://` image fetching over TLS 1.3!
+   - Full **Baseline DCT JPEG decoder** (`SOF0`/`SOF1`, `DQT`, `DHT`, `DRI`, `SOS`, MSB-first `FF 00` unstuffing, Zigzag, 64-bit-safe separable integer 8×8 IDCT, BT.601 YCbCr->RGB for Grayscale / 4:4:4 / 4:2:2 / 4:2:0 — ZERO `libjpeg`!), **8-bit & 16-bit PNG decoder** (`IHDR`, `PLTE`, multi-`IDAT`, all 5 scanline filters, RGBA alpha-blending), **24/32-bit BMP decoder**, plus live remote `http://`/`https://` image fetching over TLS 1.3 with DNS host caching!
 5. **Pure AArch64 Recursive JavaScript VM (`mc/mod_js.py`):**
    - Executes inline `<script>` blocks directly in raw AArch64: `var`/`let`/`const`, 64-bit integer arithmetic (`+ - * / %`), string concatenation, comparisons (`< <= > >= == != === !==`), `i++`/`i--`/`+=`/`-=`, `if`/`else`, `while`, `for`, **recursive user-defined `function name(p1, p2) { ... return expr; }` with lexical call-frame variable shadowing**, DOM bindings (`document.write`, `document.title`, `document.body.style.backgroundColor`), plus step budget (4096) & recursion-depth (20) safety guards.
-6. **HTML5 Tokenizer, CSS Cascade & Layout Engine (`mc/mod_html.py`):**
-   - Streaming HTML5 parser, implicit sibling auto-close (`<dt>/<dd>/<li>/<p>/<tr>/<td>/<th>`), `<svg><title>` isolation, HTML entities (named + decimal + hex) & UTF-8 punctuation mapping.
-   - `<style>` stylesheet + inline `style=""` + legacy `bgcolor` cascade, perceptual luma (`R*3+G*6+B`) contrast adaptation, box model (backgrounds, borders, padding, margins, `margin: auto` centering, `display: block/inline/none/flex`), `#fragment` anchor table (512 entries), interactive `<form>`/`<input>` widgets, word-wrapping, and link hit-testing.
-7. **Software 32bpp Rasterizer & Raw X11R6 Binary Wire Protocol GUI (`mc/mod_render.py`, `mc/mod_x11.py`, `mc/font8x16.py`):**
-   - Embedded 1,520-byte 8×16 bitmap font, clipped 32bpp XRGB framebuffer rasterizer, dark-mode chrome (Back/Fwd/Reload/GO/Home, `TLS`/`HTTP`/`FILE` badge, editable URL bar, scrollbar, status bar showing verified TLS cert SAN, `GZIP`, HTTP status, binary size & ms telemetry), `--dump-ppm` output.
+6. **Modern CSS3 Cascade, HTML5 Tokenizer & Flexbox/Grid Layout Engine (`mc/mod_css.py`, `mc/mod_html.py`):**
+   - External `<link rel="stylesheet">` fetching over TCP/TLS 1.3 & `file://`, `:root` CSS custom properties (`var(--name, fallback)`), `@layer` unwrapping, viewport-aware `@media` (`width>=`, `min-width`, `max-width`, `height<=`, rejecting `print`/`reduced`/`light`), full colors (`#RGB`/`#RGBA`/`#RRGGBB`/`#RRGGBBAA`, `rgb`/`rgba`, `color-mix`, `linear-gradient`, `light-dark`, `inherit`), CSS math (`clamp`/`min`/`max`/`calc`, `px`/`em`/`rem`/`vw`/`vh`/`svh`/`ch`/`%`), compound (`.a.b`), descendant (`A B`), child (`A > B`), and attribute (`[attr=val]`) selectors with 3-tier specificity cascade.
+   - Full horizontal & vertical Flexbox (`flex-direction`, `justify-content: center/space-between/end`, `align-items: center/end`, `gap`, `inline-flex`, `min-height` vertical centering), shrink-to-fit pills, CSS Grid multi-column layout, `text-align: center/right`, `text-transform: uppercase/lowercase`, `list-style: none`, WCAG `.sr-only` clipping, `position: fixed/absolute`, scaled/rounded images, `#fragment` anchors, and interactive `<form>`/`<input>`.
+7. **Proportional Sans-Serif Smooth 32bpp Rasterizer & Native GUI (`mc/mod_render.py`, `mc/mod_x11.py`, `mc/mod_macos.py`, `mc/font8x16.py`):**
+   - DEFLATE-packed proportional sans-serif 8×16 bitmap font (inflated at runtime by our own AArch64 `deflate_inflate`), bilinear smooth-step anti-aliased heading upscaling, anti-aliased rounded rectangles (`border-radius` px & `%`) and partial/rounded borders, 2× box-filtered alpha-composited rounded image blitter, and dark-mode browser chrome.
    - Speaks **raw X11R6 binary wire protocol** directly over `/tmp/.X11-unix/X<N>` with `$XAUTHORITY` `MIT-MAGIC-COOKIE-1` authentication, striped `PutImage`, full mouse & keyboard event loop: clickable links, hover preview, mouse-wheel & arrow scrolling, editable URL bar (`l`), **clickable green `TLS` security badge / `c` key live TLS 1.3 & X.509 Certificate Inspector**, **interactive Find-in-Page (`/` + `n` with gold match highlighting)**, **interactive HTML `<form>`/`<input>` GET & POST submission**, **View-Source (`u`)**, and built-in `about:home`.
 
 ---
@@ -93,9 +99,10 @@ Full raw measurements: [`benchmarks/BENCHMARKS.md`](benchmarks/BENCHMARKS.md) ·
 ## Usage, Controls & Audit Commands
 
 ```bash
-# Build standalone static ELF64 directly from raw AArch64 machine-code words (ZERO gcc/ld/as)
-python3 mc/build.py           # emits ./browser (65,496 B) + browser.manifest.txt
-python3 mc/build.py --strip   # emits ./browser.stripped (59,020 B, zero section headers)
+# Build standalone static Linux ELF64 OR native Apple Silicon macOS Mach-O (ZERO gcc/clang/ld/as)
+python3 mc/build.py           # emits ./browser (64,256 B ELF64) + browser.manifest.txt
+python3 mc/build.py --macos   # emits ./browser-macos (82,224 B Apple Silicon Mach-O)
+python3 mc/build.py --strip   # emits ./browser.stripped (zero section headers)
 
 # Verify strict static zero-dependency ELF64 binary & full disassembly
 readelf -h browser            # ELF64, AArch64, ET_EXEC, Entry 0x400080

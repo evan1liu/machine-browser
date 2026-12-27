@@ -151,6 +151,20 @@ def emit_tls(p: Program) -> None:
         p.label(".done")
         p.epilogue([X19, X20, X21, X22])
 
+    # Tiny leaf helper: decode ASN.1 DER length at X26 (< X0) -> X1: len or -1
+    with p.func("_der_len"):
+        p.ldrb_post(W1, X26, 1); p.tbz(W1, 7, ".ok")
+        p.and_imm(W2, W1, 0x7F); p.cmp_imm(W2, 3); p.bhi(".err")
+        p.mov_imm(X1, 0)
+        p.label(".lp")
+        p.cbz(W2, ".ok"); p.cmp(X26, X0); p.bhs(".err")
+        p.ldrb_post(W3, X26, 1); p.lsl_imm(X1, X1, 8); p.orr(X1, X1, X3)
+        p.sub_imm(W2, W2, 1); p.b(".lp")
+        p.label(".err")
+        p.mov_imm(X1, -1)
+        p.label(".ok")
+        p.ret()
+
     # ------------------------------------------------------------------
     # _tls_parse_x509_cert(host=X0): Parses leaf X.509 DER cert captured in TLS_CERT_BUF
     # Extracts LeafCert byte length, Issuer CN, Subject CN, walks ALL SubjectAltName
@@ -236,21 +250,10 @@ def emit_tls(p: Program) -> None:
 
         # Parse OCTET STRING (0x04) + DER length, then SEQUENCE (0x30) + DER length -> X1 = seq_len
         p.label(".san_oct")
-        for tag_idx, expected_tag in enumerate((0x04, 0x30)):
+        for expected_tag in (0x04, 0x30):
             p.add_imm(X0, X26, 4); p.cmp(X0, X22); p.bhi(".adv")
             p.ldrb_post(W1, X26, 1); p.cmp_imm(W1, expected_tag); p.bne(".adv")
-            p.ldrb_post(W1, X26, 1)
-            p.tbz(W1, 7, f".san_s{tag_idx}")
-            p.and_imm(W2, W1, 0x7F)
-            p.cmp_imm(W2, 3); p.bhi(".adv")
-            p.mov_imm(X1, 0)
-            p.label(f".san_l{tag_idx}")
-            p.cbz(W2, f".san_s{tag_idx}")
-            p.cmp(X26, X22); p.bhs(".adv")
-            p.ldrb_post(W3, X26, 1)
-            p.lsl_imm(X1, X1, 8); p.orr(X1, X1, X3)
-            p.sub_imm(W2, W2, 1); p.b(f".san_l{tag_idx}")
-            p.label(f".san_s{tag_idx}")
+            p.mov(X0, X22); p.bl("_der_len"); p.cmp_imm(X1, 0); p.blt(".adv")
 
         # X26 = start of GeneralNames inside SAN SEQUENCE; X27 = min(X26 + seq_len, X22)
         p.add(X27, X26, X1)
@@ -259,17 +262,9 @@ def emit_tls(p: Program) -> None:
         p.label(".san_loop")
         p.add_imm(X0, X26, 2); p.cmp(X0, X27); p.bhi(".san_done")
         p.ldrb_post(W0, X26, 1)        # GeneralName tag (0x82 = dNSName)
-        p.ldrb_post(W1, X26, 1)        # DER length byte
-        p.tbz(W1, 7, ".gn_len_ok")
-        p.and_imm(W2, W1, 0x7F)
-        p.cmp_imm(W2, 3); p.bhi(".san_done")
-        p.mov_imm(X1, 0)
-        p.label(".gn_len_l")
-        p.cbz(W2, ".gn_len_ok")
-        p.cmp(X26, X27); p.bhs(".san_done")
-        p.ldrb_post(W3, X26, 1)
-        p.lsl_imm(X1, X1, 8); p.orr(X1, X1, X3)
-        p.sub_imm(W2, W2, 1); p.b(".gn_len_l")
+        p.str(X0, SP, 72)
+        p.mov(X0, X27); p.bl("_der_len"); p.cmp_imm(X1, 0); p.blt(".san_done")
+        p.ldr(X0, SP, 72)
 
         p.label(".gn_len_ok")
         p.add(X4, X26, X1); p.cmp(X4, X27); p.bhi(".san_done")
@@ -498,6 +493,12 @@ def emit_tls(p: Program) -> None:
         p.label(".done")
         p.epilogue([X19, X20, X21, X22, X23], stack_bytes=32)
 
+    with p.func("_tls_hmac32"):
+        p.mov_imm(X1, 32); p.mov_imm(X3, 32); p.b("hmac_sha256")
+
+    with p.func("_tls_sha_upd"):
+        p.add_imm(X0, X19, TLS_SHA_CTX); p.b("sha256_update")
+
     # ------------------------------------------------------------------
     # _tls_hkdf32(sec=X0, lbl=X1, llen=X2, ctx=X3, out=X4)
     # Compact helper: HKDF-Expand-Label(sec, lbl, llen, ctx, ctx?32:0, out, 32)
@@ -631,10 +632,7 @@ def emit_tls(p: Program) -> None:
         p.strb(W26, X22, 8)
 
         # Hash ClientHello handshake message (X22+5, len=rec_len) into transcript_sha!
-        p.add_imm(X0, X19, TLS_SHA_CTX)
-        p.add_imm(X1, X22, 5)
-        p.mov(X2, X25)
-        p.bl("sha256_update")
+        p.add_imm(X1, X22, 5); p.mov(X2, X25); p.bl("_tls_sha_upd")
 
         # Send ClientHello record
         p.ldr(X0, X19, TLS_FD); p.mov(X1, X22); p.mov(X2, X24); p.bl("write_all")
@@ -647,78 +645,44 @@ def emit_tls(p: Program) -> None:
         p.mov(X24, X0)                 # X24 = rec_len
         p.mov_imm(X9, TLS_RX_PLN_BUF); p.add(X22, X19, X9)  # X22 = ServerHello bytes
 
-        p.ldrb(W0, X22, 0)
-        p.cmp_imm(W0, 0x02); p.bne(".err")       # must be ServerHello (2)
-        # Handshake msg len (u24be)
+        p.ldrb(W0, X22, 0); p.cmp_imm(W0, 0x02); p.bne(".err")
         p.ldrb(W1, X22, 1); p.ldrb(W2, X22, 2); p.ldrb(W3, X22, 3)
         p.lsl_imm(W1, W1, 16); p.orr(W1, W1, W2, "lsl", 8); p.orr(W25, W1, W3)
-        p.add_imm(X25, X25, 4)         # total SH handshake msg bytes (4 + body)
-        p.cmp(X25, X24); p.bhi(".err")
+        p.add_imm(X25, X25, 4); p.cmp(X25, X24); p.bhi(".err")
 
-        # Feed ServerHello into transcript_sha!
-        p.add_imm(X0, X19, TLS_SHA_CTX); p.mov(X1, X22); p.mov(X2, X25); p.bl("sha256_update")
+        p.mov(X1, X22); p.mov(X2, X25); p.bl("_tls_sha_upd")
 
-        # Parse ServerHello body:
-        # offset 4: legacy_ver(2), 6..37: random(32), 38: session_id_len
-        p.ldrb(W0, X22, 38)
-        p.add_imm(X23, X22, 39)
-        p.add(X23, X23, X0)            # points at cipher_suite (2B)
-        # Accept 0x1303 (TLS_CHACHA20_POLY1305_SHA256) or 0x1301 (TLS_AES_128_GCM_SHA256)
-        p.ldrb(W0, X23, 0); p.ldrb(W1, X23, 1); p.orr(W0, W1, W0, "lsl", 8)
+        p.ldrb(W0, X22, 38); p.add_imm(X23, X22, 39); p.add(X23, X23, X0)
+        p.ldrh(W0, X23, 0); p.rev16(W0, W0)
         p.mov_imm(W1, 0x1303); p.cmp(W0, W1); p.beq(".sh_cs_ok")
         p.mov_imm(W1, 0x1301); p.cmp(W0, W1); p.bne(".err")
         p.label(".sh_cs_ok")
-        p.str(W0, X19, TLS_CIPHER)
-        p.add_imm(X23, X23, 3)         # skip cipher_suite(2) + compression(1)
+        p.str(W0, X19, TLS_CIPHER); p.add_imm(X23, X23, 3)
 
-        # Extensions list: u16be ext_total_len
-        p.ldrb(W0, X23, 0); p.ldrb(W1, X23, 1)
-        p.orr(W26, W1, W0, "lsl", 8)
-        p.add_imm(X23, X23, 2)
-        p.add(X26, X23, X26)           # X26 = ext_end
-        p.mov_imm(X27, 0)              # found_key_share = 0
+        p.ldrh_post(W26, X23, 2); p.rev16(W26, W26); p.add(X26, X23, X26); p.mov_imm(X27, 0)
 
         p.label(".sh_ext")
         p.add_imm(X0, X23, 4); p.cmp(X0, X26); p.bhi(".sh_ext_done")
-        p.ldrb(W0, X23, 0); p.ldrb(W1, X23, 1); p.orr(W9, W1, W0, "lsl", 8)   # ext_type
-        p.ldrb(W0, X23, 2); p.ldrb(W1, X23, 3); p.orr(W10, W1, W0, "lsl", 8)  # ext_len
-        p.add_imm(X23, X23, 4)
+        p.ldrh_post(W9, X23, 2); p.rev16(W9, W9)
+        p.ldrh_post(W10, X23, 2); p.rev16(W10, W10)
         p.cmp_imm(W9, 0x0033); p.bne(".sh_ext_next")
-        # key_share: group(u16be=0x001d), klen(u16be=32), pubkey(32B)
         p.cmp_imm(W10, 36); p.blo(".err")
-        p.ldrb(W0, X23, 0); p.ldrb(W1, X23, 1); p.orr(W0, W1, W0, "lsl", 8)
-        p.cmp_imm(W0, 0x001D); p.bne(".err")
-        p.ldrb(W0, X23, 2); p.ldrb(W1, X23, 3); p.orr(W0, W1, W0, "lsl", 8)
-        p.cmp_imm(W0, 32); p.bne(".err")
+        p.ldrh(W0, X23, 0); p.rev16(W0, W0); p.cmp_imm(W0, 0x001D); p.bne(".err")
+        p.ldrh(W0, X23, 2); p.rev16(W0, W0); p.cmp_imm(W0, 32); p.bne(".err")
         p.add_imm(X0, X19, TLS_S_PUB); p.add_imm(X1, X23, 4); p.mov_imm(X2, 32); p.bl("memcpy")
         p.mov_imm(X27, 1)
         p.label(".sh_ext_next")
-        p.add(X23, X23, X10)
-        p.b(".sh_ext")
+        p.add(X23, X23, X10); p.b(".sh_ext")
 
         p.label(".sh_ext_done")
         p.cbz(X27, ".err")
 
         # ---- 3. RFC 8446 §7.1 Handshake Key Schedule ----
-        # shared = X25519(c_priv, s_pub)
-        p.add_imm(X0, X19, TLS_SHARED)
-        p.add_imm(X1, X19, TLS_C_PRIV)
-        p.add_imm(X2, X19, TLS_S_PUB)
-        p.bl("x25519")
-
-        # early_secret = HMAC(zero32, zero32) -> TLS_TMP_H1
-        p.add_imm(X0, X19, TLS_ZERO32); p.mov_imm(X1, 32)
-        p.add_imm(X2, X19, TLS_ZERO32); p.mov_imm(X3, 32)
-        p.add_imm(X4, X19, TLS_TMP_H1); p.bl("hmac_sha256")
-
-        # derived_early = HKDF-Expand-Label(early_secret, "derived", empty_hash, 32) -> TLS_TMP_H2
+        p.add_imm(X0, X19, TLS_SHARED); p.add_imm(X1, X19, TLS_C_PRIV); p.add_imm(X2, X19, TLS_S_PUB); p.bl("x25519")
+        p.add_imm(X0, X19, TLS_ZERO32); p.mov(X2, X0); p.add_imm(X4, X19, TLS_TMP_H1); p.bl("_tls_hmac32")
         p.add_imm(X0, X19, TLS_TMP_H1); p.adr(X1, lbl_lbl_derived); p.mov_imm(X2, 7)
         p.add_imm(X3, X19, TLS_EMPTY_HASH); p.add_imm(X4, X19, TLS_TMP_H2); p.bl("_tls_hkdf32")
-
-        # hs_secret = HMAC(derived_early, shared) -> TLS_HS_SEC
-        p.add_imm(X0, X19, TLS_TMP_H2); p.mov_imm(X1, 32)
-        p.add_imm(X2, X19, TLS_SHARED); p.mov_imm(X3, 32)
-        p.add_imm(X4, X19, TLS_HS_SEC); p.bl("hmac_sha256")
+        p.add_imm(X0, X19, TLS_TMP_H2); p.add_imm(X2, X19, TLS_SHARED); p.add_imm(X4, X19, TLS_HS_SEC); p.bl("_tls_hmac32")
 
         # th_sh = SHA256(ClientHello || ServerHello) -> TLS_TMP_H1
         p.add_imm(X0, X19, TLS_SHA_CTX); p.add_imm(X1, X19, TLS_TMP_H1); p.bl("sha256_final")
@@ -783,7 +747,7 @@ def emit_tls(p: Program) -> None:
 
         # Non-Finished message: hash its 4-byte header into transcript_sha right away!
         p.label(".hs_hash_hdr")
-        p.add_imm(X0, X19, TLS_SHA_CTX); p.add_imm(X1, SP, 32); p.mov_imm(X2, 4); p.bl("sha256_update")
+        p.add_imm(X1, SP, 32); p.mov_imm(X2, 4); p.bl("_tls_sha_upd")
         p.b(".hs_byte_loop")
 
         # Consume up to min(msg_rem, X23 - X22) bytes of current handshake message body
@@ -808,8 +772,7 @@ def emit_tls(p: Program) -> None:
         p.add(X26, X26, X2); p.str(X26, X19, TLS_CERT_CAP)
 
         p.label(".hs_hash_chunk")
-        # Hash chunk directly into transcript_sha
-        p.add_imm(X0, X19, TLS_SHA_CTX); p.mov(X1, X22); p.mov(X2, X25); p.bl("sha256_update")
+        p.mov(X1, X22); p.mov(X2, X25); p.bl("_tls_sha_upd")
         p.add(X22, X22, X25)
         p.b(".hs_byte_loop")
 
@@ -827,52 +790,32 @@ def emit_tls(p: Program) -> None:
         p.add_imm(X0, X19, TLS_S_HS_TR); p.adr(X1, lbl_lbl_fin); p.mov_imm(X2, 8)
         p.mov_imm(X3, 0); p.add_imm(X4, X19, TLS_TMP_H2); p.bl("_tls_hkdf32")
 
-        # expected = HMAC(s_fin_key, th_pre_sfin [TLS_TMP_H1]) -> [SP+48..79]
-        p.add_imm(X0, X19, TLS_TMP_H2); p.mov_imm(X1, 32)
-        p.add_imm(X2, X19, TLS_TMP_H1); p.mov_imm(X3, 32)
-        p.add_imm(X4, SP, 48); p.bl("hmac_sha256")
+        p.add_imm(X0, X19, TLS_TMP_H2); p.add_imm(X2, X19, TLS_TMP_H1)
+        p.add_imm(X4, SP, 48); p.bl("_tls_hmac32")
 
-        # Compare 32 bytes with received Finished payload (TLS_HS_FIN_BUF + 4)
         p.add_imm(X0, SP, 48); p.add_imm(X1, X19, TLS_HS_FIN_BUF + 4); p.mov_imm(X2, 32)
-        p.bl("memcmp")
-        p.cbnz(X0, ".err")             # Server Finished verification FAILED!
+        p.bl("memcmp"); p.cbnz(X0, ".err")
 
-        # Feed Server Finished (36 bytes) into transcript_sha!
-        p.add_imm(X0, X19, TLS_SHA_CTX); p.add_imm(X1, X19, TLS_HS_FIN_BUF); p.mov_imm(X2, 36)
-        p.bl("sha256_update")
+        p.add_imm(X1, X19, TLS_HS_FIN_BUF); p.mov_imm(X2, 36); p.bl("_tls_sha_upd")
 
-        # ---- 6. Derive Master & Application Traffic Secrets (from transcript thru Server Finished!) ----
-        # th_sfin -> TLS_TMP_H1
         p.add_imm(X0, X19, TLS_SHA_CTX); p.add_imm(X1, X19, TLS_TMP_H1); p.bl("sha256_final")
-
-        # derived_hs = HKDF-Expand-Label(hs_secret, "derived", empty_hash, 32) -> TLS_TMP_H2
         p.add_imm(X0, X19, TLS_HS_SEC); p.adr(X1, lbl_lbl_derived); p.mov_imm(X2, 7)
         p.add_imm(X3, X19, TLS_EMPTY_HASH); p.add_imm(X4, X19, TLS_TMP_H2); p.bl("_tls_hkdf32")
+        p.add_imm(X0, X19, TLS_TMP_H2); p.add_imm(X2, X19, TLS_ZERO32)
+        p.add_imm(X4, X19, TLS_MASTER); p.bl("_tls_hmac32")
 
-        # master_secret = HMAC(derived_hs, zero32) -> TLS_MASTER
-        p.add_imm(X0, X19, TLS_TMP_H2); p.mov_imm(X1, 32)
-        p.add_imm(X2, X19, TLS_ZERO32); p.mov_imm(X3, 32)
-        p.add_imm(X4, X19, TLS_MASTER); p.bl("hmac_sha256")
-
-        # c_app_traffic & s_app_traffic
         p.add_imm(X0, X19, TLS_MASTER); p.adr(X1, lbl_lbl_cap); p.mov_imm(X2, 12)
         p.add_imm(X3, X19, TLS_TMP_H1); p.add_imm(X4, X19, TLS_C_APP_TR); p.bl("_tls_hkdf32")
-
         p.add_imm(X0, X19, TLS_MASTER); p.adr(X1, lbl_lbl_sap); p.mov_imm(X2, 12)
         p.add_imm(X3, X19, TLS_TMP_H1); p.add_imm(X4, X19, TLS_S_APP_TR); p.bl("_tls_hkdf32")
 
-        # ---- 7. Send Client ChangeCipherSpec + Encrypted Client Finished (with handshake write key!) ----
         p.ldr(X0, X19, TLS_FD); p.adr(X1, lbl_ccs_pkt); p.mov_imm(X2, 6); p.bl("write_all")
-
-        # c_fin_key = HKDF-Expand-Label(c_hs_traffic, "finished", "", 32) -> TLS_TMP_H2
         p.add_imm(X0, X19, TLS_C_HS_TR); p.adr(X1, lbl_lbl_fin); p.mov_imm(X2, 8)
         p.mov_imm(X3, 0); p.add_imm(X4, X19, TLS_TMP_H2); p.bl("_tls_hkdf32")
 
-        # Client Finished message (36 bytes) at TLS_HS_FIN_BUF: 14 00 00 20 || HMAC(c_fin_key, th_sfin)
         p.mov_imm(W0, 0x20000014); p.str(W0, X19, TLS_HS_FIN_BUF)
-        p.add_imm(X0, X19, TLS_TMP_H2); p.mov_imm(X1, 32)
-        p.add_imm(X2, X19, TLS_TMP_H1); p.mov_imm(X3, 32)
-        p.add_imm(X4, X19, TLS_HS_FIN_BUF + 4); p.bl("hmac_sha256")
+        p.add_imm(X0, X19, TLS_TMP_H2); p.add_imm(X2, X19, TLS_TMP_H1)
+        p.add_imm(X4, X19, TLS_HS_FIN_BUF + 4); p.bl("_tls_hmac32")
 
         p.mov_imm(W0, 0x16); p.add_imm(X1, X19, TLS_HS_FIN_BUF); p.mov_imm(X2, 36)
         p.bl("_tls_send_encrypted")
@@ -997,39 +940,31 @@ def emit_tls(p: Program) -> None:
     s_hex_up   = p.cstr("0123456789ABCDEF")
 
     with p.func("tls_format_info"):
-        p.prologue([X19, X20, X21])
-        p.mov(X19, X0)                 # cursor
-        p.mov(X20, X1)                 # host
-        p.ldr(X21, STATE, ST_PTR_TLS)  # TLS ctx
+        p.prologue([X19, X20, X21, X22])
+        p.mov(X19, X0); p.mov(X20, X1)
+        p.ldr(X21, STATE, ST_PTR_TLS)
+        p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X22, X21, X9)  # X22 = cert info base (0xDC00)
 
         p.mov(X0, X19); p.adr(X1, s_ti_hdr); p.bl("strcpy_end")
         p.ldr(W9, X21, TLS_CIPHER); p.mov_imm(W10, 0x1301)
         p.adr(X2, s_ti_c_aes); p.adr(X1, s_ti_c_ch); p.cmp(W9, W10); p.csel(X1, X2, X1, "eq")
         p.bl("strcpy_end")
-        p.adr(X1, s_ti_kx); p.bl("strcpy_end")
-        p.mov(X1, X20); p.bl("strcpy_end")
+        p.adr(X1, s_ti_kx); p.bl("strcpy_end"); p.mov(X1, X20); p.bl("strcpy_end")
         p.adr(X1, s_ti_ms); p.bl("strcpy_end"); p.mov(X19, X0)
         p.ldr(X1, X21, TLS_HS_MS); p.bl("itoa_u64"); p.add(X0, X19, X0)
         p.adr(X1, s_ti_ms_u); p.bl("strcpy_end"); p.mov(X19, X0)
         p.ldr(X1, X21, TLS_CERT_LEN); p.bl("itoa_u64"); p.add(X0, X19, X0)
-        p.adr(X1, s_ti_der); p.bl("strcpy_end")
-        p.mov_imm(X1, TLS_CERT_ISSUER); p.add(X1, X21, X1); p.bl("strcpy_end")
-        p.adr(X1, s_ti_subj); p.bl("strcpy_end")
-        p.mov_imm(X1, TLS_CERT_SUBJ); p.add(X1, X21, X1); p.bl("strcpy_end")
-        p.adr(X1, s_ti_san); p.bl("strcpy_end")
-        p.mov_imm(X1, TLS_CERT_SAN); p.add(X1, X21, X1); p.bl("strcpy_end")
+        p.adr(X1, s_ti_der);  p.bl("strcpy_end"); p.mov(X1, X22); p.bl("strcpy_end")
+        p.adr(X1, s_ti_subj); p.bl("strcpy_end"); p.add_imm(X1, X22, 0x40); p.bl("strcpy_end")
+        p.adr(X1, s_ti_san);  p.bl("strcpy_end"); p.add_imm(X1, X22, 0x80); p.bl("strcpy_end")
         p.adr(X1, s_ti_scnt); p.bl("strcpy_end"); p.mov(X19, X0)
-        p.mov_imm(X1, TLS_CERT_SAN_CNT); p.add(X1, X21, X1); p.ldr(X1, X1, 0)
-        p.bl("itoa_u64"); p.add(X0, X19, X0)
-        p.adr(X1, s_ti_ver); p.bl("strcpy_end")
-        p.mov_imm(X1, TLS_CERT_VERIFIED); p.add(X1, X21, X1); p.ldr(X1, X1, 0)
+        p.ldr(X1, X22, 0xC8); p.bl("itoa_u64"); p.add(X0, X19, X0)
+        p.adr(X1, s_ti_ver);  p.bl("strcpy_end")
+        p.ldr(X1, X22, 0xC0)
         p.adr(X2, s_ti_vok); p.adr(X3, s_ti_vbad); p.cmp_imm(X1, 0); p.csel(X1, X2, X3, "ne")
         p.bl("strcpy_end")
-        p.adr(X1, s_ti_fp); p.bl("strcpy_end")
-        p.mov(X2, X0)
-        p.mov_imm(X1, TLS_CERT_FP); p.add(X1, X21, X1)
-        p.adr(X3, s_hex_up)
-        p.mov_imm(X4, 0)
+        p.adr(X1, s_ti_fp); p.bl("strcpy_end"); p.mov(X2, X0)
+        p.add_imm(X1, X22, 0xD0); p.adr(X3, s_hex_up); p.mov_imm(X4, 0)
         p.label(".fp_hex")
         p.cmp_imm(X4, 32); p.bhs(".fp_done")
         p.ldrb_reg(W5, X1, X4)
@@ -1040,7 +975,6 @@ def emit_tls(p: Program) -> None:
         p.label(".fp_nocol")
         p.add_imm(X4, X4, 1); p.b(".fp_hex")
         p.label(".fp_done")
-        p.mov_imm(W6, ord("\n")); p.strb_post(W6, X2, 1)
-        p.strb(WZR, X2, 0)
+        p.mov_imm(W6, ord("\n")); p.strb_post(W6, X2, 1); p.strb(WZR, X2, 0)
         p.mov(X0, X2)
-        p.epilogue([X19, X20, X21])
+        p.epilogue([X19, X20, X21, X22])

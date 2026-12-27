@@ -3,12 +3,15 @@
 
 PYTHON ?= python3
 
-.PHONY: all build strip audit disassemble verify-elf benchmark tls-info clean
+.PHONY: all build macos strip audit disassemble verify-elf benchmark tls-info clean
 
 all: build
 
 build:
 	$(PYTHON) mc/build.py
+
+macos:
+	$(PYTHON) mc/build.py --macos
 
 strip:
 	$(PYTHON) mc/build.py --strip

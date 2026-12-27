@@ -10,7 +10,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from mc.arch64 import X0, X1, X2, X3, X4, X6, X19, X20, X21, X22, X23, X24, WZR, STATE
+from mc.arch64 import X0, X1, X2, X3, X4, X6, X19, X20, X21, X22, X23, X24, W0, WZR, STATE
 from mc.program import Program
 from mc.mod_runtime import emit_runtime
 from mc.mod_crypto import emit_crypto
@@ -22,6 +22,7 @@ from mc.mod_js import emit_js
 from mc.mod_html import emit_html_css
 from mc.mod_render import emit_render
 from mc.mod_x11 import emit_x11
+from mc.mod_macos import emit_macos, MACOS_DYLIBS
 from mc.state import (
     ST_LOAD_MS, ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN,
     ST_PTR_URL, ST_PTR_SCRATCH, ST_MODE, ST_DUMP_PATH, ST_TLS_FORCE_AES,
@@ -30,9 +31,9 @@ from mc.state import (
 
 
 def _assemble_browser(
-    bin_size_val: int = 0, has_tls: bool = True, strip: bool = False
+    bin_size_val: int = 0, has_tls: bool = True, strip: bool = False, target: str = "linux"
 ) -> tuple[bytes, dict, Program]:
-    p = Program()
+    p = Program(target=target)
     emit_runtime(p, entry_fn="browser_main")
     if has_tls:
         emit_crypto(p)
@@ -42,7 +43,11 @@ def _assemble_browser(
     emit_js(p)
     emit_html_css(p, has_img=True, has_js=True)
     emit_render(p, bin_size_val=bin_size_val)
-    emit_x11(p)
+    if target == "darwin":
+        emit_x11(p, gui=False)
+        emit_macos(p)
+    else:
+        emit_x11(p, gui=True)
 
     s_def_url   = p.cstr("about:home")
     s_flg_http  = p.cstr("--dump-http")
@@ -53,18 +58,12 @@ def _assemble_browser(
     s_flg_aes   = p.cstr("--tls-aes")
     s_flg_ver   = p.cstr("--version")
     s_flg_help  = p.cstr("--help")
-    s_version   = p.cstr("AArch64-MachineBrowser 1.0 (static ELF64, 0 shared libs, pure ARMv8-A machine code)\n")
-    s_usage     = p.cstr(
-        "AArch64 Pure Machine-Code Web Browser (Zero libc/OpenSSL/Xlib)\n"
-        "Usage:\n"
-        "  ./browser [url]                    Interactive X11 GUI (default: about:home)\n"
-        "  ./browser --dump-ppm <f> <url>     Render page + chrome to PPM\n"
-        "  ./browser --dump-layout <url>      Dump HTML5/CSS layout & links\n"
-        "  ./browser --dump-http <url>        Fetch HTTP/HTTPS body to stdout\n"
-        "  ./browser [--tls-aes] --tls-info <h> TLS 1.3 handshake & X.509 cert\n"
-        "  ./browser --resolve <base> <href>  Resolve relative URL\n"
-        "  ./browser --version                Print version\n"
+    s_version   = p.cstr(
+        "AArch64-MachineBrowser 1.0 (native arm64 Mach-O, pure ARMv8-A machine code, zero clang/ld/WebKit)\n"
+        if target == "darwin"
+        else "AArch64-MachineBrowser 1.0 (static ELF64, 0 shared libs, pure ARMv8-A machine code)\n"
     )
+    s_usage     = p.cstr("AArch64 Pure Machine-Code Web Browser\nUsage: ./browser [--dump-ppm|--dump-layout|--dump-http|--tls-info|--resolve] [url]\n")
     s_ti_fail   = p.cstr("TLS_HANDSHAKE_FAILED\n")
     s_hdr_stat  = p.cstr("STATUS: ")
     s_hdr_url   = p.cstr(" | URL: ")
@@ -73,6 +72,12 @@ def _assemble_browser(
     s_nl        = p.cstr("\n")
     s_err_pfx   = p.cstr("FETCH_ERROR: ")
     s_x11_err   = p.cstr("X11_ERROR: could not connect to DISPLAY\n")
+
+    with p.func("_bm_wr2"):
+        p.mov_imm(X0, 2); p.b("write_cstr")
+
+    with p.func("_bm_wu2"):
+        p.mov_imm(X0, 2); p.b("write_u64")
 
     with p.func("browser_main"):
         p.prologue([X19, X20, X21, X22, X23, X24])
@@ -83,6 +88,14 @@ def _assemble_browser(
 
         p.cmp_imm(X19, 2)
         p.blt(".run_x11")
+
+        # Skip macOS LaunchServices `-psn_...` argument when double-clicked as .app bundle!
+        if target == "darwin":
+            p.ldr(X21, X20, 8)
+            p.ldrb(W0, X21, 0); p.cmp_imm(W0, ord("-")); p.bne(".chk_aes_arg")
+            p.ldrb(W0, X21, 1); p.cmp_imm(W0, ord("p")); p.bne(".chk_aes_arg")
+            p.b(".run_x11")
+            p.label(".chk_aes_arg")
 
         # Optional composable --tls-aes modifier before any command/URL!
         p.ldr(X21, X20, 8)
@@ -140,7 +153,7 @@ def _assemble_browser(
         p.label(".ti_err_cl")
         p.mov(X0, X23); p.syscall(SYS_close)
         p.label(".ti_err")
-        p.mov_imm(X0, 2); p.adr(X1, s_ti_fail); p.bl("write_cstr")
+        p.adr(X1, s_ti_fail); p.bl("_bm_wr2")
         p.mov_imm(X0, 1); p.b(".done")
 
         # --dump-http <url>
@@ -181,7 +194,7 @@ def _assemble_browser(
         p.str(X23, STATE, ST_MODE)
         p.bl("x11_connect_and_open")
         p.cmp_imm(X0, 0); p.bge(".x11_ok")
-        p.mov_imm(X0, 2); p.adr(X1, s_x11_err); p.bl("write_cstr")
+        p.adr(X1, s_x11_err); p.bl("_bm_wr2")
         p.mov_imm(X0, 1); p.b(".done")
 
         p.label(".x11_ok")
@@ -198,21 +211,21 @@ def _assemble_browser(
         p.bl("http_fetch")
         p.cmp_imm(X0, 0); p.bge(".fetch_ok")
         p.mov(X21, X0)
-        p.mov_imm(X0, 2); p.adr(X1, s_err_pfx); p.bl("write_cstr")
-        p.neg(X1, X21); p.mov_imm(X0, 2); p.bl("write_u64")
-        p.mov_imm(X0, 2); p.adr(X1, s_nl); p.bl("write_cstr")
+        p.adr(X1, s_err_pfx); p.bl("_bm_wr2")
+        p.neg(X1, X21); p.bl("_bm_wu2")
+        p.adr(X1, s_nl); p.bl("_bm_wr2")
         p.mov_imm(X0, 1); p.b(".done")
 
         p.label(".fetch_ok")
-        p.mov_imm(X0, 2); p.adr(X1, s_hdr_stat);  p.bl("write_cstr")
-        p.mov_imm(X0, 2); p.ldr(X1, STATE, ST_HTTP_STATUS); p.bl("write_u64")
-        p.mov_imm(X0, 2); p.adr(X1, s_hdr_url);   p.bl("write_cstr")
-        p.mov_imm(X0, 2); p.ldr(X1, STATE, ST_PTR_URL); p.bl("write_cstr")
-        p.mov_imm(X0, 2); p.adr(X1, s_hdr_ms);    p.bl("write_cstr")
-        p.mov_imm(X0, 2); p.ldr(X1, STATE, ST_LOAD_MS); p.bl("write_u64")
-        p.mov_imm(X0, 2); p.adr(X1, s_hdr_bytes); p.bl("write_cstr")
-        p.mov_imm(X0, 2); p.ldr(X1, STATE, ST_HTTP_BODY_LEN); p.bl("write_u64")
-        p.mov_imm(X0, 2); p.adr(X1, s_nl);        p.bl("write_cstr")
+        p.adr(X1, s_hdr_stat);  p.bl("_bm_wr2")
+        p.ldr(X1, STATE, ST_HTTP_STATUS); p.bl("_bm_wu2")
+        p.adr(X1, s_hdr_url);   p.bl("_bm_wr2")
+        p.ldr(X1, STATE, ST_PTR_URL); p.bl("_bm_wr2")
+        p.adr(X1, s_hdr_ms);    p.bl("_bm_wr2")
+        p.ldr(X1, STATE, ST_LOAD_MS); p.bl("_bm_wu2")
+        p.adr(X1, s_hdr_bytes); p.bl("_bm_wr2")
+        p.ldr(X1, STATE, ST_HTTP_BODY_LEN); p.bl("_bm_wu2")
+        p.adr(X1, s_nl);        p.bl("_bm_wr2")
 
         p.cmp_imm(X23, MODE_DUMP_HTTP); p.bne(".cli_layout")
         p.mov_imm(X0, 1)
@@ -242,17 +255,20 @@ def _assemble_browser(
         p.label(".done")
         p.epilogue([X19, X20, X21, X22, X23, X24])
 
-    elf, info = p.build(entry="_start", include_sections=not strip, include_symbols=not strip)
+    if target == "darwin":
+        elf, info = p.build_macho64(entry="_start", dylibs=MACOS_DYLIBS)
+    else:
+        elf, info = p.build(entry="_start", include_sections=not strip, include_symbols=not strip)
     return elf, info, p
 
 
-def build_browser(has_tls: bool = True, strip: bool = False) -> tuple[bytes, dict, Program]:
-    """Two-pass build so the status bar displays the exact final ELF64 byte count."""
-    elf1, info1, _ = _assemble_browser(bin_size_val=0x12345, has_tls=has_tls, strip=strip)
+def build_browser(has_tls: bool = True, strip: bool = False, target: str = "linux") -> tuple[bytes, dict, Program]:
+    """Two-pass build so the status bar displays the exact final binary byte count."""
+    elf1, info1, _ = _assemble_browser(bin_size_val=0x12345, has_tls=has_tls, strip=strip, target=target)
     # Use exact size from pass 1; iterate until fixed point (at most 2 passes)
     size = len(elf1)
     for _ in range(3):
-        elf, info, prog = _assemble_browser(bin_size_val=size, has_tls=has_tls, strip=strip)
+        elf, info, prog = _assemble_browser(bin_size_val=size, has_tls=has_tls, strip=strip, target=target)
         if len(elf) == size:
             return elf, info, prog
         size = len(elf)
@@ -283,6 +299,11 @@ def write_outputs(elf: bytes, info: dict, prog: Program, out_path: str | None = 
 
 if __name__ == "__main__":
     strip_mode = "--strip" in sys.argv
-    out_p = os.path.join(ROOT, "browser.stripped") if strip_mode else None
-    elf, info, prog = build_browser(has_tls=True, strip=strip_mode)
-    write_outputs(elf, info, prog, out_path=out_p)
+    mac_mode = "--macos" in sys.argv
+    if mac_mode:
+        elf, info, prog = build_browser(has_tls=True, target="darwin")
+        write_outputs(elf, info, prog, out_path=os.path.join(ROOT, "browser-macos"))
+    else:
+        out_p = os.path.join(ROOT, "browser.stripped") if strip_mode else None
+        elf, info, prog = build_browser(has_tls=True, strip=strip_mode)
+        write_outputs(elf, info, prog, out_path=out_p)

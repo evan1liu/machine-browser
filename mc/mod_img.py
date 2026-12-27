@@ -120,7 +120,7 @@ def emit_img(p: Program) -> None:
     s_jpeg_ext     = p.cstr(".jpeg")
     s_http_get     = p.cstr("GET ")
     s_http_h11     = p.cstr(" HTTP/1.1\r\nHost: ")
-    s_http_imgtail = p.cstr("\r\nUser-Agent: AArch64-MachineBrowser/1.0\r\nAccept: image/jpeg,image/png,image/bmp,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")
+    s_http_imgtail = p.cstr("\r\nUser-Agent: MachineBrowser/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n")
     s_te_chunk     = p.cstr("chunked")
 
     # ==================================================================
@@ -770,16 +770,13 @@ def emit_img(p: Program) -> None:
         p.cmp_imm(X23, 4); p.bne(".pack")
         p.ldrb(W3, X22, 0); p.add(X22, X22, X14)
 
-        # Alpha blend (R,G,B,A) over ST_PAGE_BG (W24): out = (c*a + bg*(255-a)) >> 8
+        # Pack as 0xTTRRGGBB where TT = (255 - alpha): 0=opaque, 255=transparent!
+        # Enables true per-pixel alpha compositing over ANY card/surface background in render_frame!
         p.label(".blend")
-        p.cmp_imm(W3, 255); p.beq(".pack")
-        p.mov_imm(W4, 255); p.sub(W4, W4, W3)  # inv_a
-        p.ubfx(W5, W24, 16, 8); p.mul(W0, W0, W3); p.madd(W0, W5, W4, W0); p.lsr_imm(W0, W0, 8)
-        p.ubfx(W5, W24, 8, 8);  p.mul(W1, W1, W3); p.madd(W1, W5, W4, W1); p.lsr_imm(W1, W1, 8)
-        p.and_imm(W5, W24, 0xFF); p.mul(W2, W2, W3); p.madd(W2, W5, W4, W2); p.lsr_imm(W2, W2, 8)
-
         p.label(".pack")
+        p.mov_imm(W4, 255); p.sub(W4, W4, W3)
         p.lsl_imm(W0, W0, 16)
+        p.orr(W0, W0, W4, "lsl", 24)
         p.orr(W0, W0, W1, "lsl", 8)
         p.orr(W0, W0, W2)
         p.str_post(W0, X26, 4)
@@ -1311,12 +1308,12 @@ def emit_img(p: Program) -> None:
         p.ldr(X22, STATE, ST_PTR_IMG_POOL)
         p.mov_imm(X9, IMG_TMP_WORK + 0x1000); p.add(X23, X22, X9)  # save area (60 KB free!)
 
-        # Save BUF_SCRATCH[0..2047], BUF_URL[0..1023], BUF_HOST[0..511], BUF_PATH[0..1023], X.509 cert metadata, scheme, port
-        p.mov(X0, X23); p.ldr(X1, STATE, ST_PTR_SCRATCH); p.mov_imm(X2, 2048); p.bl("memcpy")
-        p.add_imm(X0, X23, 2048); p.ldr(X1, STATE, ST_PTR_URL);  p.mov_imm(X2, 1024); p.bl("memcpy")
-        p.add_imm(X0, X23, 3072); p.ldr(X1, STATE, ST_PTR_HOST); p.mov_imm(X2, 512);  p.bl("memcpy")
-        p.add_imm(X0, X23, 3584); p.ldr(X1, STATE, ST_PTR_PATH); p.mov_imm(X2, 1024); p.bl("memcpy")
-        p.mov_imm(X9, 4608); p.add(X0, X23, X9)
+        # Save BUF_SCRATCH[0..4095], BUF_URL[0..1023], BUF_HOST[0..511], BUF_PATH[0..1023], X.509 cert metadata, scheme, port
+        p.mov(X0, X23); p.ldr(X1, STATE, ST_PTR_SCRATCH); p.mov_imm(X2, 4096); p.bl("memcpy")
+        p.add_imm(X0, X23, 4096); p.ldr(X1, STATE, ST_PTR_URL);  p.mov_imm(X2, 1024); p.bl("memcpy")
+        p.add_imm(X0, X23, 5120); p.ldr(X1, STATE, ST_PTR_HOST); p.mov_imm(X2, 512);  p.bl("memcpy")
+        p.add_imm(X0, X23, 5632); p.ldr(X1, STATE, ST_PTR_PATH); p.mov_imm(X2, 1024); p.bl("memcpy")
+        p.add_imm(X0, X23, 6656)
         p.ldr(X1, STATE, ST_PTR_TLS); p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X1, X1, X9)
         p.mov_imm(X2, 208); p.bl("memcpy")
         p.ldr(X0, STATE, ST_URL_SCHEME); p.str(X0, SP, 0)
@@ -1415,16 +1412,62 @@ def emit_img(p: Program) -> None:
         p.mov_imm(X26, 0)
 
         p.label(".restore_ok")
-        p.ldr(X0, STATE, ST_PTR_SCRATCH); p.mov(X1, X23); p.mov_imm(X2, 2048); p.bl("memcpy")
-        p.ldr(X0, STATE, ST_PTR_URL);  p.add_imm(X1, X23, 2048); p.mov_imm(X2, 1024); p.bl("memcpy")
-        p.ldr(X0, STATE, ST_PTR_HOST); p.add_imm(X1, X23, 3072); p.mov_imm(X2, 512);  p.bl("memcpy")
-        p.ldr(X0, STATE, ST_PTR_PATH); p.add_imm(X1, X23, 3584); p.mov_imm(X2, 1024); p.bl("memcpy")
+        p.ldr(X0, STATE, ST_PTR_SCRATCH); p.mov(X1, X23); p.mov_imm(X2, 4096); p.bl("memcpy")
+        p.ldr(X0, STATE, ST_PTR_URL);  p.add_imm(X1, X23, 4096); p.mov_imm(X2, 1024); p.bl("memcpy")
+        p.ldr(X0, STATE, ST_PTR_HOST); p.add_imm(X1, X23, 5120); p.mov_imm(X2, 512);  p.bl("memcpy")
+        p.ldr(X0, STATE, ST_PTR_PATH); p.add_imm(X1, X23, 5632); p.mov_imm(X2, 1024); p.bl("memcpy")
         p.ldr(X0, STATE, ST_PTR_TLS); p.mov_imm(X9, TLS_CERT_ISSUER); p.add(X0, X0, X9)
-        p.mov_imm(X9, 4608); p.add(X1, X23, X9); p.mov_imm(X2, 208); p.bl("memcpy")
+        p.add_imm(X1, X23, 6656); p.mov_imm(X2, 208); p.bl("memcpy")
         p.ldr(X0, SP, 0); p.str(X0, STATE, ST_URL_SCHEME)
         p.ldr(X0, SP, 8); p.str(X0, STATE, ST_URL_PORT)
         p.mov(X0, X26)
         p.epilogue([X19, X20, X21, X22, X23, X24, X25, X26, X27], stack_bytes=48)
+
+    # ==================================================================
+    # _load_local_file(path=X0, dst_buf=X1, dst_cap=X2) -> X0: bytes read (0 on err)
+    # Shared by img_decode_src and css_fetch_external for file:// & relative local paths!
+    # ==================================================================
+    with p.func("_load_local_file"):
+        p.prologue([X19, X20, X21, X22])
+        p.mov(X19, X0); p.mov(X20, X1); p.mov(X21, X2)
+        # Strip file:// if present
+        p.mov(X0, X19); p.adr(X1, s_file_pfx); p.mov_imm(X2, 7); p.bl("strncasecmp")
+        p.cbnz(X0, ".chk_rel")
+        p.add_imm(X19, X19, 7); p.b(".open")
+        p.label(".chk_rel")
+        p.ldrb(W0, X19, 0); p.cmp_imm(W0, ord("/")); p.beq(".open")
+        # Resolve relative to directory of ST_PTR_PATH into IMG_TMP_FILE + 0x7E000
+        p.ldr(X22, STATE, ST_PTR_IMG_POOL); p.mov_imm(X9, IMG_TMP_FILE + 0x7E000); p.add(X22, X22, X9)
+        p.ldr(X1, STATE, ST_PTR_PATH); p.mov(X2, X1); p.mov(X3, X1)
+        p.label(".sl")
+        p.ldrb(W4, X3, 0); p.cbz(W4, ".sl_c")
+        p.cmp_imm(W4, ord("/")); p.bne(".sl_n"); p.mov(X2, X3)
+        p.label(".sl_n")
+        p.add_imm(X3, X3, 1); p.b(".sl")
+        p.label(".sl_c")
+        p.sub(X3, X2, X1); p.add_imm(X3, X3, 1)
+        p.mov(X0, X22); p.mov(X2, X3)
+        p.sub_imm(SP, SP, 16); p.str(X3, SP, 0); p.bl("memcpy")
+        p.ldr(X3, SP, 0); p.add_imm(SP, SP, 16)
+        p.add(X0, X22, X3); p.mov(X1, X19); p.bl("strcpy_end")
+        p.mov(X19, X22)
+        p.label(".open")
+        p.mov_imm(X0, -2 if p.target == "darwin" else AT_FDCWD)
+        p.mov(X1, X19); p.mov_imm(X2, O_RDONLY); p.mov_imm(X3, 0)
+        p.syscall(SYS_openat); p.cmp_imm(X0, 0); p.blt(".err")
+        p.mov(X19, X0); p.mov_imm(X22, 0)
+        p.label(".rlp")
+        p.sub(X2, X21, X22); p.cbz(X2, ".rdn")
+        p.mov(X0, X19); p.add(X1, X20, X22); p.syscall(SYS_read)
+        p.cmp_imm(X0, 0); p.ble(".rdn")
+        p.add(X22, X22, X0); p.b(".rlp")
+        p.label(".rdn")
+        p.mov(X0, X19); p.syscall(SYS_close)
+        p.mov(X0, X22); p.b(".done")
+        p.label(".err")
+        p.mov_imm(X0, 0)
+        p.label(".done")
+        p.epilogue([X19, X20, X21, X22])
 
     # ==================================================================
     # img_decode_src(src_ptr=X0, src_len=X1) -> X0: ptr to 32bpp pixels (0 if none), X1: w, X2: h
@@ -1491,36 +1534,10 @@ def emit_img(p: Program) -> None:
         p.mov(X0, X19); p.adr(X1, s_https_pfx); p.mov_imm(X2, 8); p.bl("strncasecmp")
         p.cbz(X0, ".try_remote_img")
 
-        # Check `file://`
+        # Check `file://` or relative local path when page scheme == file
         p.mov(X0, X19); p.adr(X1, s_file_pfx); p.mov_imm(X2, 7); p.bl("strncasecmp")
-        p.cbnz(X0, ".chk_rel_file")
-        p.add_imm(X19, X19, 7)
-        p.b(".open_local")
-
-        p.label(".chk_rel_file")
-        p.ldr(X0, STATE, ST_URL_SCHEME)
-        p.cmp_imm(X0, 2); p.bne(".try_remote_img")
-        p.ldrb(W0, X19, 0)
-        p.cmp_imm(W0, ord("/")); p.beq(".open_local")
-        # Resolve relative to directory of ST_PTR_PATH into IMG_TMP_FILE + 0x7E000
-        p.mov_imm(X9, 0x7E000); p.add(X22, X21, X9)
-        p.ldr(X1, STATE, ST_PTR_PATH)
-        p.mov(X2, X1); p.mov(X3, X1)
-        p.label(".rf_sl")
-        p.ldrb(W4, X3, 0); p.cbz(W4, ".rf_cpy")
-        p.cmp_imm(W4, ord("/")); p.bne(".rf_n")
-        p.mov(X2, X3)
-        p.label(".rf_n")
-        p.add_imm(X3, X3, 1); p.b(".rf_sl")
-        p.label(".rf_cpy")
-        p.sub(X3, X2, X1); p.add_imm(X3, X3, 1)
-        p.mov(X0, X22); p.mov(X2, X3)
-        p.sub_imm(SP, SP, 16); p.str(X3, SP, 0)
-        p.bl("memcpy")
-        p.ldr(X3, SP, 0); p.add_imm(SP, SP, 16)
-        p.add(X0, X22, X3); p.mov(X1, X19); p.bl("strcpy_end")
-        p.mov(X19, X22)
-        p.b(".open_local")
+        p.cbz(X0, ".open_local")
+        p.ldr(X0, STATE, ST_URL_SCHEME); p.cmp_imm(X0, 2); p.beq(".open_local")
 
         # 3. Live remote http:// or https:// JPEG/PNG/BMP image fetch (capped at 8/page for speed!)
         p.label(".try_remote_img")
@@ -1552,18 +1569,8 @@ def emit_img(p: Program) -> None:
         p.b(".detect_fmt")
 
         p.label(".open_local")
-        p.mov_imm(X0, AT_FDCWD); p.mov(X1, X19); p.mov_imm(X2, O_RDONLY); p.mov_imm(X3, 0)
-        p.syscall(SYS_openat)
-        p.cmp_imm(X0, 0); p.blt(".err")
-        p.mov(X19, X0)                 # fd
-        p.mov_imm(X22, 0)              # total read
-        p.label(".rd_loop")
-        p.mov_imm(X2, 0x7D000); p.sub(X2, X2, X22); p.cbz(X2, ".rd_done")
-        p.mov(X0, X19); p.add(X1, X21, X22); p.syscall(SYS_read)
-        p.cmp_imm(X0, 0); p.ble(".rd_done")
-        p.add(X22, X22, X0); p.b(".rd_loop")
-        p.label(".rd_done")
-        p.mov(X0, X19); p.syscall(SYS_close)
+        p.mov(X0, X19); p.mov(X1, X21); p.mov_imm(X2, 0x7D000); p.bl("_load_local_file")
+        p.mov(X22, X0)
 
         # Auto-detect PNG, JPEG (0xFF 0xD8), or BMP magic bytes
         p.label(".detect_fmt")

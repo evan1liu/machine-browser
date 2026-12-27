@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from typing import Iterator
 
 from .arch64 import (
-    Reg, X0, X1, X2, X3, X4, X5, X6, X7, X8, X16, X17, XZR, WZR, SP, FP, LR,
+    Reg, X0, X1, X2, X3, X4, X5, X6, X7, X8, X16, X17,
+    X19, X20, X21, X22, X23, X24, X25, X26, X27, XZR, WZR, SP, FP, LR,
     encode_bitmask_imm,
     enc_add_imm, enc_adds_imm, enc_sub_imm, enc_subs_imm,
     enc_movn, enc_movz, enc_movk,
@@ -27,10 +28,16 @@ from .arch64 import (
     enc_madd, enc_msub, enc_mul, enc_umulh, enc_smulh, enc_umaddl,
     enc_csel, enc_csinc, enc_csinv, enc_csneg, enc_cset, enc_csetm,
     enc_b, enc_bl, enc_b_cond, enc_cbz, enc_tbz,
-    enc_br, enc_blr, enc_ret, enc_svc, enc_brk, enc_nop,
+    enc_br, enc_blr, enc_ret, enc_svc, enc_brk, enc_nop, enc_scvtf_dx, enc_fcvtzs_xd,
     enc_ldr_str_uimm, enc_ldr_str_simm, enc_ldr_str_reg, enc_ldp_stp, enc_ldr_lit,
 )
 from .elf64 import BASE_VADDR, TEXT_OFFSET, build_elf64
+from .macho64 import MACHO_BASE, MACHO_PAGE, MACHO_TEXT_OFF, build_macho64
+
+_LINUX_TO_DARWIN_SYS = {
+    56: 463, 57: 6, 63: 3, 64: 4, 93: 1, 94: 1,
+    198: 97, 203: 98, 206: 133, 207: 29, 208: 105, 222: 197,
+}
 
 
 @dataclass
@@ -44,7 +51,8 @@ class Fixup:
 class Program:
     """Direct AArch64 32-bit machine-code emitter and ELF64 image assembler."""
 
-    def __init__(self) -> None:
+    def __init__(self, target: str = "linux") -> None:
+        self.target: str = target
         self.words: list[int] = []
         self.comments: dict[int, str] = {}
         self.text_labels: dict[str, int] = {}       # label -> byte offset in .text
@@ -54,8 +62,12 @@ class Program:
         self._rodata_dedup: dict[tuple[bytes, int], str] = {}
         self.fixups: list[Fixup] = []
         self.functions: list[tuple[str, int, int]] = []  # (name, start_off, end_off)
+        self.imports: list[tuple[int, str]] = []    # (dylib_ord, sym) for Mach-O __got
+        self._import_map: dict[tuple[int, str], int] = {}
         self._cur_func: str | None = None
         self._auto_id: int = 0
+        self._used_save_pairs: set[int] = set()
+        self._save_emitted: bool = False
 
     @property
     def pc(self) -> int:
@@ -531,10 +543,41 @@ class Program:
     def nop(self) -> None:
         self.emit(enc_nop())
 
+    def scvtf_dx(self, dd: int, rn: Reg) -> None:
+        self.emit(enc_scvtf_dx(dd, rn))
+
+    def fcvtzs_xd(self, rd: Reg, dn: int) -> None:
+        self.emit(enc_fcvtzs_xd(rd, dn))
+
+    def import_sym(self, dylib_ord: int, sym: str) -> int:
+        key = (dylib_ord, sym)
+        if key not in self._import_map:
+            self._import_map[key] = len(self.imports) * 8
+            self.imports.append(key)
+        return self._import_map[key]
+
+    def call_import(self, got_off: int) -> None:
+        idx = self.emit(0)
+        self.fixups.append(Fixup(idx, "adrp_got", "__GOT__", (X16,)))
+        self.ldr(X16, X16, got_off)
+        self.blr(X16)
+
+    def load_import(self, rd: Reg, got_off: int) -> None:
+        idx = self.emit(0)
+        self.fixups.append(Fixup(idx, "adrp_got", "__GOT__", (rd,)))
+        self.ldr(rd, rd, got_off)
+
     def syscall(self, nr: int) -> None:
-        """Emit raw Linux AArch64 syscall (`mov x8, #nr; svc #0`)."""
-        self.movz(X8, nr)
-        self.svc(0)
+        """Emit raw OS syscall (Linux `mov x8; svc #0` or Darwin `mov x16; svc #0x80` + -errno)."""
+        if self.target == "darwin":
+            dnr = _LINUX_TO_DARWIN_SYS[nr]
+            self.movz(X16, dnr)
+            self.svc(0x80)
+            self.emit(enc_b_cond("cc", 8))  # skip neg when Carry clear (success)
+            self.neg(X0, X0)
+        else:
+            self.movz(X8, nr)
+            self.svc(0)
 
     # ------------------------------------------------------------------
     # Loads & Stores
@@ -684,31 +727,72 @@ class Program:
         self.emit(enc_ldp_stp(False, 0b011, rt, rt2, rn, offset))
 
     # ------------------------------------------------------------------
-    # Function Prologue / Epilogue Convenience Helpers
+    # Function Prologue / Epilogue Convenience Helpers (-msave-restore)
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _outline_pairs(saved: list[Reg] | tuple[Reg, ...]) -> int:
+        """Return helper pair count (1..5) for AAPCS64 outlined save/restore, or 0 for inline."""
+        if not saved:
+            return 0
+        if all(r.bits == 64 and not r.is_sp and 19 <= r.num <= 27 for r in saved):
+            return (max(r.num for r in saved) - 19) // 2 + 1
+        return 0
+
+    def _emit_save_restore_helpers(self) -> None:
+        """Emit compact shared AAPCS64 register save/restore stubs once at end of `.text`."""
+        if not self._used_save_pairs or self._save_emitted:
+            return
+        self._save_emitted = True
+        reg_pairs = [(X19, X20), (X21, X22), (X23, X24), (X25, X26), (X27, XZR)]
+        for k in sorted(self._used_save_pairs):
+            with self.func(f"__save_p{k}"):
+                self.stp_pre(FP, X16, SP, -16)
+                for i in range(k):
+                    self.stp_pre(reg_pairs[i][0], reg_pairs[i][1], SP, -16)
+                self.ret()
+        max_k = max(self._used_save_pairs)
+        with self.func("__rest_regs"):
+            for k in range(max_k, 0, -1):
+                if k in self._used_save_pairs:
+                    self.label(f"__rest_p{k}")
+                r1, r2 = reg_pairs[k - 1]
+                if r2 is XZR:
+                    self.ldr_post(r1, SP, 16)
+                else:
+                    self.ldp_post(r1, r2, SP, 16)
+            self.ldp_post(FP, LR, SP, 16)
+            self.ret()
 
     def prologue(self, saved: list[Reg] = (), stack_bytes: int = 0) -> int:
         """Emit standard AAPCS64 frame prologue saving FP/LR + callee-saved regs.
 
-        Returns the frame size (always 16-byte aligned).
-        Local stack space lives at `[SP, #0 .. stack_bytes-1]`.
+        Uses outlined save/restore helpers (`-msave-restore` via IP0/X16) for X19..X27,
+        keeping local stack space at `[SP, #0 .. stack_bytes-1]`.
         """
+        local_aligned = (stack_bytes + 15) & ~15
+        k = self._outline_pairs(saved)
+        if k:
+            self._used_save_pairs.add(k)
+            self.mov(X16, LR)
+            self.bl(f"__save_p{k}")
+            if local_aligned:
+                self.sub_imm(SP, SP, local_aligned)
+            return (k + 1) * 16 + local_aligned
+
         regs = list(saved)
         if len(regs) % 2 == 1:
             regs.append(XZR)
         pair_count = 1 + len(regs) // 2
         save_bytes = pair_count * 16
-        local_aligned = (stack_bytes + 15) & ~15
         total = save_bytes + local_aligned
         if total <= 504 and local_aligned == 0:
-            # Compact zero-local prologue: single pre-indexed stp FP/LR!
             self.stp_pre(FP, LR, SP, -total)
             off = 16
             for i in range(0, len(regs), 2):
                 self.stp(regs[i], regs[i + 1], SP, off)
                 off += 16
         elif total <= 512:
-            # Allocate frame + save FP, LR (FP unused within small frames)
             self.sub_imm(SP, SP, total)
             self.stp(FP, LR, SP, local_aligned)
             off = local_aligned + 16
@@ -716,7 +800,6 @@ class Program:
                 self.stp(regs[i], regs[i + 1], SP, off)
                 off += 16
         else:
-            # Large stack frame: save regs near FP first, then sub SP for locals
             self.sub_imm(SP, SP, save_bytes)
             self.stp(FP, LR, SP, 0)
             self.mov(FP, SP)
@@ -730,12 +813,20 @@ class Program:
 
     def epilogue(self, saved: list[Reg] = (), stack_bytes: int = 0) -> None:
         """Emit matching AAPCS64 epilogue and `ret`."""
+        local_aligned = (stack_bytes + 15) & ~15
+        k = self._outline_pairs(saved)
+        if k:
+            self._used_save_pairs.add(k)
+            if local_aligned:
+                self.add_imm(SP, SP, local_aligned)
+            self.b(f"__rest_p{k}")
+            return
+
         regs = list(saved)
         if len(regs) % 2 == 1:
             regs.append(XZR)
         pair_count = 1 + len(regs) // 2
         save_bytes = pair_count * 16
-        local_aligned = (stack_bytes + 15) & ~15
         total = save_bytes + local_aligned
         if total <= 504 and local_aligned == 0:
             off = 16
@@ -779,6 +870,7 @@ class Program:
 
     def build(self, entry: str = "_start", include_sections: bool = True, include_symbols: bool = True) -> tuple[bytes, dict]:
         """Resolve all PC-relative fixups directly into raw 32-bit machine words and emit ELF64."""
+        self._emit_save_restore_helpers()
         text_size = len(self.words) * 4
         text_vaddr = BASE_VADDR + TEXT_OFFSET
         rodata_pad = ((TEXT_OFFSET + text_size + 15) & ~15) - (TEXT_OFFSET + text_size)
@@ -824,10 +916,11 @@ class Program:
 
         symbols = None
         if include_sections and include_symbols:
+            core_syms = {"_start", "browser_main"}
             symbols = []
             for name, start, end in self.functions:
-                # Emit all public API symbols + `_start` (omit private `_*` helpers & rodata objs to save >2.6 KB!)
-                if name == "_start" or not name.startswith("_"):
+                # Export core subsystem symbols in ELF .symtab (all funcs still in browser.manifest.txt)
+                if name in core_syms or len(self.functions) <= 24:
                     symbols.append((name, text_vaddr + start, end - start, 1, True))
 
         elf, info = build_elf64(
@@ -841,6 +934,50 @@ class Program:
         info["function_count"] = len(self.functions)
         info["resolved_words"] = resolved
         return elf, info
+
+    def build_macho64(self, entry: str, dylibs: list[str]) -> tuple[bytes, dict]:
+        """Resolve all fixups (including Mach-O __DATA __got ADRP) and emit native Apple Silicon Mach-O."""
+        self._emit_save_restore_helpers()
+        text_size = len(self.words) * 4
+        text_vaddr = MACHO_BASE + MACHO_TEXT_OFF
+        rodata_off = ((MACHO_TEXT_OFF + text_size + 15) & ~15)
+        rodata_vaddr = MACHO_BASE + rodata_off
+        data_vaddr = MACHO_BASE + ((rodata_off + len(self.rodata_buf) + MACHO_PAGE - 1) & ~(MACHO_PAGE - 1))
+
+        def target_vaddr(label: str) -> int:
+            if label == "__GOT__":
+                return data_vaddr
+            if label in self.text_labels:
+                return text_vaddr + self.text_labels[label]
+            if label in self.rodata_labels:
+                return rodata_vaddr + self.rodata_labels[label]
+            raise KeyError(f"Undefined label: {label!r}")
+
+        resolved = list(self.words)
+        for fx in self.fixups:
+            pc_vaddr = text_vaddr + fx.word_index * 4
+            t_vaddr = target_vaddr(fx.target)
+            delta = t_vaddr - pc_vaddr
+            if fx.kind == "b": resolved[fx.word_index] = enc_b(delta)
+            elif fx.kind == "bl": resolved[fx.word_index] = enc_bl(delta)
+            elif fx.kind == "b_cond": resolved[fx.word_index] = enc_b_cond(fx.extra[0], delta)
+            elif fx.kind == "cbz": resolved[fx.word_index] = enc_cbz(fx.extra[0], delta, nz=False)
+            elif fx.kind == "cbnz": resolved[fx.word_index] = enc_cbz(fx.extra[0], delta, nz=True)
+            elif fx.kind == "tbz": resolved[fx.word_index] = enc_tbz(fx.extra[0], fx.extra[1], delta, nz=False)
+            elif fx.kind == "tbnz": resolved[fx.word_index] = enc_tbz(fx.extra[0], fx.extra[1], delta, nz=True)
+            elif fx.kind == "adr": resolved[fx.word_index] = enc_adr(fx.extra[0], delta)
+            elif fx.kind == "ldr_lit": resolved[fx.word_index] = enc_ldr_lit(fx.extra[0], delta)
+            elif fx.kind == "adrp_got":
+                page_delta = (t_vaddr >> 12) - (pc_vaddr >> 12)
+                resolved[fx.word_index] = enc_adrp(fx.extra[0], page_delta)
+            else: raise ValueError(f"Unknown fixup kind {fx.kind}")
+
+        text_bytes = struct.pack(f"<{len(resolved)}I", *resolved)
+        macho, info = build_macho64(text_bytes, bytes(self.rodata_buf), self.text_labels[entry], dylibs, self.imports)
+        info["instruction_count"] = len(resolved)
+        info["function_count"] = len(self.functions)
+        info["resolved_words"] = resolved
+        return macho, info
 
     def format_hex_manifest(self, info: dict) -> str:
         """Generate an auditable hex/word manifest of every emitted AArch64 instruction."""

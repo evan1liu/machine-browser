@@ -667,6 +667,18 @@ def enc_blr(rn: Reg) -> int:
     return 0xD63F0000 | (n << 5)
 
 
+def enc_scvtf_dx(dd: int, rn: Reg) -> int:
+    """SCVTF Dd, Xn (signed int64 -> float64)"""
+    n = _check_reg(rn, bits=64, allow_sp=False)
+    return 0x9E620000 | (n << 5) | (dd & 31)
+
+
+def enc_fcvtzs_xd(rd: Reg, dn: int) -> int:
+    """FCVTZS Xd, Dn (float64 -> signed int64)"""
+    d = _check_reg(rd, bits=64, allow_sp=False)
+    return 0x9E780000 | ((dn & 31) << 5) | d
+
+
 def enc_ret(rn: Reg = LR) -> int:
     n = _check_reg(rn, bits=64, allow_sp=False)
     return 0xD65F0000 | (n << 5)

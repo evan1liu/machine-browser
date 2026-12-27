@@ -1,25 +1,26 @@
 """Global runtime State struct offsets (pinned in register X28 / STATE) and arena map."""
 
-ARENA_SIZE = 0x1C00000  # 28 MB virtual anonymous mmap (demand-paged!)
+ARENA_SIZE = 0x2000000  # 32 MB virtual anonymous mmap (demand-paged!)
 
-# Fixed offsets inside the 28 MB arena
+# Fixed offsets inside the 32 MB arena
 OFF_BUF_URL        = 0x001000   # 4 KB  current URL
 OFF_BUF_HOST       = 0x002000   # 1 KB  parsed host
 OFF_BUF_PATH       = 0x002400   # 4 KB  parsed path + query
 OFF_BUF_TITLE      = 0x003400   # 512 B page <title>
 OFF_BUF_STATUS     = 0x003600   # 512 B status bar message
 OFF_BUF_URL_INPUT  = 0x003800   # 2 KB  editable URL bar buffer
-OFF_BUF_SCRATCH    = 0x004000   # 64 KB general scratch (DNS, HTTP req, X11, temp)
+OFF_BUF_SCRATCH    = 0x004000   # 64 KB general scratch (DNS, HTTP req, X11, layout)
 OFF_BUF_HISTORY    = 0x014000   # 64 KB 32 * 2048 B navigation history
 OFF_BUF_TLS        = 0x024000   # 64 KB TLS 1.3 state + record buffers
-OFF_BUF_CSS_RULES  = 0x034000   # 128 KB parsed CSS rules (1024 * 128 B)
-OFF_BUF_LINKS      = 0x054000   # 256 KB clickable links (1024 * 256 B)
-OFF_BUF_DRAW_CMDS  = 0x094000   # 2 MB  display list (32768 * 64 B)
-OFF_BUF_TEXT_POOL  = 0x294000   # 2 MB  decoded text & entity pool
-OFF_BUF_HTTP_RAW   = 0x494000   # 4 MB  raw HTTP/HTTPS receive buffer
-OFF_BUF_HTTP_BODY  = 0x894000   # 4 MB  decoded HTTP body (dechunked)
-OFF_BUF_FB         = 0xC94000   # 10 MB 32bpp XRGB framebuffer (up to 1440x1440+)
-OFF_BUF_IMG_POOL   = 0x1694000  # 5 MB  decoded inline image pool
+OFF_BUF_CSS_VARS   = 0x034000   # 32 KB CSS custom properties (256 * 128 B)
+OFF_BUF_CSS_RULES  = 0x03C000   # 512 KB parsed CSS rules (2048 * 256 B)
+OFF_BUF_LINKS      = 0x0BC000   # 256 KB clickable links (1024 * 256 B)
+OFF_BUF_DRAW_CMDS  = 0x0FC000   # 2 MB  display list (32768 * 64 B)
+OFF_BUF_TEXT_POOL  = 0x2FC000   # 2 MB  decoded text & entity pool
+OFF_BUF_HTTP_RAW   = 0x4FC000   # 4 MB  raw HTTP/HTTPS receive buffer
+OFF_BUF_HTTP_BODY  = 0x8FC000   # 4 MB  decoded HTTP body (dechunked)
+OFF_BUF_FB         = 0xCFC000   # 10 MB 32bpp XRGB framebuffer (up to 1440x1440+)
+OFF_BUF_IMG_POOL   = 0x16FC000  # 5 MB  decoded inline image pool
 
 # Capacities
 CAP_HTTP_RAW       = 0x400000 - 4096
@@ -27,7 +28,8 @@ CAP_HTTP_BODY      = 0x400000 - 4096
 CAP_TEXT_POOL      = 0x200000 - 4096
 CAP_DRAW_CMDS      = 32768
 CAP_LINKS          = 1024
-CAP_CSS_RULES      = 1024
+CAP_CSS_RULES      = 2048
+CAP_CSS_VARS       = 256
 CAP_HISTORY        = 32
 HIST_ENTRY_SIZE    = 2048
 
@@ -138,6 +140,11 @@ ST_POST_LEN        = 0x290  # optional HTTP POST body byte length (0 = GET)
 ST_TLS_FORCE_AES   = 0x298  # 1 = offer only TLS_AES_128_GCM_SHA256 (0x1301)
 ST_IMG_FETCH_CNT   = 0x2A0  # remote images fetched on current page (capped at 8)
 ST_DNS_CACHE_IP    = 0x2A8  # cached IPv4 for last resolved host (stored at BUF_HOST+512)
+ST_CSS_VAR_CNT     = 0x2B0  # count of parsed CSS custom properties (--*)
+ST_CSS_FETCH_CNT   = 0x2B8  # count of fetched external <link rel="stylesheet"> files
+ST_PTR_CSS_VARS    = 0x2C0  # base pointer to BUF_CSS_VARS (256 * 128 B)
+ST_FONT_READY      = 0x3F8  # 1 once DEFLATE-compressed 8x16 font is inflated into STATE+0x400
+ST_FONT_BUF        = 0x400  # 1,520 B inflated 8x16 bitmap font inside page 0 of arena (0x400..0x9EF)
 
 # Mode enum
 MODE_X11         = 0

@@ -6,7 +6,7 @@ environment lookup, monotonic millisecond timing, and arena initialization.
 
 from __future__ import annotations
 from .arch64 import (
-    X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15,
+    X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15, X16,
     X19, X20, X21, X22, X23, X24, X25, X26, X27, STATE, FP, LR, SP, XZR,
     W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, WZR,
 )
@@ -21,12 +21,12 @@ from .state import (
     ARENA_SIZE,
     OFF_BUF_URL, OFF_BUF_HOST, OFF_BUF_PATH, OFF_BUF_TITLE, OFF_BUF_STATUS,
     OFF_BUF_URL_INPUT, OFF_BUF_SCRATCH, OFF_BUF_HISTORY, OFF_BUF_TLS,
-    OFF_BUF_CSS_RULES, OFF_BUF_LINKS, OFF_BUF_DRAW_CMDS, OFF_BUF_TEXT_POOL,
+    OFF_BUF_CSS_VARS, OFF_BUF_CSS_RULES, OFF_BUF_LINKS, OFF_BUF_DRAW_CMDS, OFF_BUF_TEXT_POOL,
     OFF_BUF_HTTP_RAW, OFF_BUF_HTTP_BODY, OFF_BUF_FB, OFF_BUF_IMG_POOL,
     ST_ARGC, ST_ARGV, ST_ENVP, ST_START_MS, ST_WIN_W, ST_WIN_H,
     ST_PTR_URL, ST_PTR_HOST, ST_PTR_PATH, ST_PTR_TITLE, ST_PTR_STATUS,
     ST_PTR_URL_INPUT, ST_PTR_SCRATCH, ST_PTR_HISTORY, ST_PTR_TLS,
-    ST_PTR_CSS_RULES, ST_PTR_LINKS, ST_PTR_DRAW_CMDS, ST_PTR_TEXT_POOL,
+    ST_PTR_CSS_VARS, ST_PTR_CSS_RULES, ST_PTR_LINKS, ST_PTR_DRAW_CMDS, ST_PTR_TEXT_POOL,
     ST_PTR_HTTP_RAW, ST_PTR_HTTP_BODY, ST_PTR_FB, ST_PTR_IMG_POOL,
     ST_HOVER_LINK, ST_HIST_POS, ST_PAGE_BG, ST_HTTP_CLEN,
     DEFAULT_WIN_W, DEFAULT_WIN_H,
@@ -36,36 +36,41 @@ from .state import (
 def emit_runtime(p: Program, entry_fn: str = "browser_main") -> None:
     """Emit `_start` and all core libc-free runtime routines in raw AArch64 machine code."""
 
+    is_mac = (p.target == "darwin")
+
     # ------------------------------------------------------------------
-    # _start: Linux ELF64 entry point (sp -> [argc, argv0, ..., NULL, envp0, ...])
+    # _start: Linux ELF64 (stack) or Darwin Mach-O LC_MAIN (X0=argc, X1=argv, X2=envp)
     # ------------------------------------------------------------------
     with p.func("_start"):
-        p.mov(X19, SP)                 # save initial stack pointer
-        p.ldr(X20, X19, 0)             # X20 = argc
-        p.add_imm(X21, X19, 8)         # X21 = argv
-        # envp = argv + (argc + 1) * 8
-        p.add_imm(X22, X20, 1)
-        p.add(X22, X21, X22, "lsl", 3) # X22 = envp
+        if is_mac:
+            p.mov(X20, X0); p.mov(X21, X1); p.mov(X22, X2)
+        else:
+            p.mov(X19, SP)             # save initial stack pointer
+            p.ldr(X20, X19, 0)         # X20 = argc
+            p.add_imm(X21, X19, 8)     # X21 = argv
+            # envp = argv + (argc + 1) * 8
+            p.add_imm(X22, X20, 1)
+            p.add(X22, X21, X22, "lsl", 3) # X22 = envp
 
-        # Ignore SIGPIPE so closed sockets return -EPIPE instead of killing browser
-        p.sub_imm(SP, SP, 32)
-        p.mov_imm(X0, SIG_IGN)
-        p.str(X0, SP, 0)               # sa_handler = SIG_IGN
-        p.str(XZR, SP, 8)              # sa_flags = 0
-        p.str(XZR, SP, 16)             # sa_restorer = 0
-        p.str(XZR, SP, 24)             # sa_mask = 0
-        p.mov_imm(X0, SIGPIPE)
-        p.mov(X1, SP)
-        p.mov_imm(X2, 0)
-        p.mov_imm(X3, 8)
-        p.syscall(SYS_rt_sigaction)
-        p.add_imm(SP, SP, 32)
+            # Ignore SIGPIPE so closed sockets return -EPIPE instead of killing browser
+            p.sub_imm(SP, SP, 32)
+            p.mov_imm(X0, SIG_IGN)
+            p.str(X0, SP, 0)           # sa_handler = SIG_IGN
+            p.str(XZR, SP, 8)          # sa_flags = 0
+            p.str(XZR, SP, 16)         # sa_restorer = 0
+            p.str(XZR, SP, 24)         # sa_mask = 0
+            p.mov_imm(X0, SIGPIPE)
+            p.mov(X1, SP)
+            p.mov_imm(X2, 0)
+            p.mov_imm(X3, 8)
+            p.syscall(SYS_rt_sigaction)
+            p.add_imm(SP, SP, 32)
 
-        # mmap(NULL, ARENA_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+        # mmap(NULL, ARENA_SIZE, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0)
         p.mov_imm(X0, 0)
         p.mov_imm(X1, ARENA_SIZE)
         p.mov_imm(X2, PROT_READ | PROT_WRITE)
-        p.mov_imm(X3, MAP_PRIVATE | MAP_ANONYMOUS)
+        p.mov_imm(X3, 0x1002 if is_mac else (MAP_PRIVATE | MAP_ANONYMOUS))
         p.mov_imm(X4, -1)
         p.mov_imm(X5, 0)
         p.syscall(SYS_mmap)
@@ -107,6 +112,7 @@ def emit_runtime(p: Program, entry_fn: str = "browser_main") -> None:
             (ST_PTR_SCRATCH,   OFF_BUF_SCRATCH),
             (ST_PTR_HISTORY,   OFF_BUF_HISTORY),
             (ST_PTR_TLS,       OFF_BUF_TLS),
+            (ST_PTR_CSS_VARS,  OFF_BUF_CSS_VARS),
             (ST_PTR_CSS_RULES, OFF_BUF_CSS_RULES),
             (ST_PTR_LINKS,     OFF_BUF_LINKS),
             (ST_PTR_DRAW_CMDS, OFF_BUF_DRAW_CMDS),
@@ -134,38 +140,48 @@ def emit_runtime(p: Program, entry_fn: str = "browser_main") -> None:
         p.syscall(SYS_exit_group)
 
     # ------------------------------------------------------------------
-    # clock_ms() -> X0: monotonic time in milliseconds
+    # clock_ms() -> X0: monotonic/wall time in milliseconds
     # ------------------------------------------------------------------
     with p.func("clock_ms"):
         p.sub_imm(SP, SP, 16)
-        p.mov_imm(X0, CLOCK_MONOTONIC)
-        p.mov(X1, SP)
-        p.syscall(SYS_clock_gettime)
-        p.ldr(X0, SP, 0)               # tv_sec
-        p.ldr(X1, SP, 8)               # tv_nsec
-        p.add_imm(SP, SP, 16)
-        p.mov_imm(X2, 1000)
-        p.mul(X0, X0, X2)
-        p.mov_imm(X2, 1000000)
-        p.udiv(X1, X1, X2)
+        if is_mac:
+            p.mov(X0, SP); p.mov_imm(X1, 0); p.movz(X16, 116); p.svc(0x80)
+            p.ldr(X0, SP, 0); p.ldr(W1, SP, 8); p.add_imm(SP, SP, 16)
+            p.mov_imm(X2, 1000); p.mul(X0, X0, X2); p.udiv(X1, X1, X2)
+        else:
+            p.mov_imm(X0, CLOCK_MONOTONIC)
+            p.mov(X1, SP)
+            p.syscall(SYS_clock_gettime)
+            p.ldr(X0, SP, 0)           # tv_sec
+            p.ldr(X1, SP, 8)           # tv_nsec
+            p.add_imm(SP, SP, 16)
+            p.mov_imm(X2, 1000)
+            p.mul(X0, X0, X2)
+            p.mov_imm(X2, 1000000)
+            p.udiv(X1, X1, X2)
         p.add(X0, X0, X1)
         p.ret()
 
     # ------------------------------------------------------------------
-    # clock_us() -> X0: monotonic time in microseconds
+    # clock_us() -> X0: time in microseconds
     # ------------------------------------------------------------------
     with p.func("clock_us"):
         p.sub_imm(SP, SP, 16)
-        p.mov_imm(X0, CLOCK_MONOTONIC)
-        p.mov(X1, SP)
-        p.syscall(SYS_clock_gettime)
-        p.ldr(X0, SP, 0)
-        p.ldr(X1, SP, 8)
-        p.add_imm(SP, SP, 16)
-        p.mov_imm(X2, 1000000)
-        p.mul(X0, X0, X2)
-        p.mov_imm(X2, 1000)
-        p.udiv(X1, X1, X2)
+        if is_mac:
+            p.mov(X0, SP); p.mov_imm(X1, 0); p.movz(X16, 116); p.svc(0x80)
+            p.ldr(X0, SP, 0); p.ldr(W1, SP, 8); p.add_imm(SP, SP, 16)
+            p.mov_imm(X2, 1000000); p.mul(X0, X0, X2)
+        else:
+            p.mov_imm(X0, CLOCK_MONOTONIC)
+            p.mov(X1, SP)
+            p.syscall(SYS_clock_gettime)
+            p.ldr(X0, SP, 0)
+            p.ldr(X1, SP, 8)
+            p.add_imm(SP, SP, 16)
+            p.mov_imm(X2, 1000000)
+            p.mul(X0, X0, X2)
+            p.mov_imm(X2, 1000)
+            p.udiv(X1, X1, X2)
         p.add(X0, X0, X1)
         p.ret()
 
@@ -604,26 +620,30 @@ def emit_runtime(p: Program, entry_fn: str = "browser_main") -> None:
     # getrandom_bytes(buf=X0, len=X1) -> X0: 0 on success
     # ------------------------------------------------------------------
     with p.func("getrandom_bytes"):
-        p.prologue([X19, X20])
-        p.mov(X19, X0)
-        p.mov(X20, X1)
-        p.label(".loop")
-        p.cbz(X20, ".ok")
-        p.mov(X0, X19)
-        p.mov(X1, X20)
-        p.mov_imm(X2, 0)
-        p.syscall(SYS_getrandom)
-        p.cmp_imm(X0, 0)
-        p.bgt(".adv")
-        p.cmp_imm(X0, -4)
-        p.beq(".loop")
-        p.mov_imm(X0, -1)
-        p.b(".out")
-        p.label(".adv")
-        p.add(X19, X19, X0)
-        p.sub(X20, X20, X0)
-        p.b(".loop")
-        p.label(".ok")
-        p.mov_imm(X0, 0)
-        p.label(".out")
-        p.epilogue([X19, X20])
+        if is_mac:
+            p.movz(X16, 500); p.svc(0x80)  # Darwin SYS_getentropy(buf, len <= 256)
+            p.mov_imm(X0, 0); p.ret()
+        else:
+            p.prologue([X19, X20])
+            p.mov(X19, X0)
+            p.mov(X20, X1)
+            p.label(".loop")
+            p.cbz(X20, ".ok")
+            p.mov(X0, X19)
+            p.mov(X1, X20)
+            p.mov_imm(X2, 0)
+            p.syscall(SYS_getrandom)
+            p.cmp_imm(X0, 0)
+            p.bgt(".adv")
+            p.cmp_imm(X0, -4)
+            p.beq(".loop")
+            p.mov_imm(X0, -1)
+            p.b(".out")
+            p.label(".adv")
+            p.add(X19, X19, X0)
+            p.sub(X20, X20, X0)
+            p.b(".loop")
+            p.label(".ok")
+            p.mov_imm(X0, 0)
+            p.label(".out")
+            p.epilogue([X19, X20])
