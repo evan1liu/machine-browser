@@ -262,9 +262,11 @@ def build_browser(has_tls: bool = True, strip: bool = False) -> tuple[bytes, dic
 def write_outputs(elf: bytes, info: dict, prog: Program, out_path: str | None = None) -> str:
     is_default = out_path is None
     out_path = out_path or os.path.join(ROOT, "browser")
-    with open(out_path, "wb") as f:
+    tmp_path = out_path + ".tmp"
+    with open(tmp_path, "wb") as f:
         f.write(elf)
-    os.chmod(out_path, os.stat(out_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    os.chmod(tmp_path, os.stat(tmp_path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    os.replace(tmp_path, out_path)
 
     if is_default:
         manifest_path = os.path.join(ROOT, "browser.manifest.txt")

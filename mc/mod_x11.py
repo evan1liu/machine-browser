@@ -13,6 +13,7 @@ Speaks the raw X11R6 binary wire protocol directly over Unix domain socket
 """
 
 from __future__ import annotations
+import zlib
 from .arch64 import (
     X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15,
     X19, X20, X21, X22, X23, X24, X25, X26, X27, STATE, SP, XZR,
@@ -33,7 +34,7 @@ from .state import (
     INP_OFF_X, INP_OFF_Y, INP_OFF_W, INP_OFF_H, INP_OFF_VLEN, INP_OFF_SUBMIT,
     INP_OFF_NAME, INP_OFF_ACTION, INP_OFF_VAL,
     ST_HTTP_STATUS, ST_HTTP_BODY_PTR, ST_HTTP_BODY_LEN, ST_CONTENT_TYPE,
-    ST_URL_SCHEME, ST_IS_HTTPS, ST_LOAD_MS, ST_DRAW_CNT, ST_POST_PTR, ST_POST_LEN,
+    ST_URL_SCHEME, ST_IS_HTTPS, ST_HTTP_GZIP, ST_LOAD_MS, ST_DRAW_CNT, ST_POST_PTR, ST_POST_LEN,
     ST_X11_FD, ST_X11_RID_BASE, ST_X11_RID_MASK, ST_X11_ROOT_WIN,
     ST_X11_ROOT_VIS, ST_X11_WIN_ID, ST_X11_GC_ID, ST_X11_DEPTH, ST_X11_RUNNING,
     ST_PTR_URL, ST_PTR_HOST, ST_PTR_URL_INPUT, ST_PTR_STATUS, ST_PTR_SCRATCH, ST_PTR_HISTORY,
@@ -60,7 +61,7 @@ def emit_x11(p: Program) -> None:
     s_mit_cookie  = p.cstr("MIT-MAGIC-COOKIE-1")
     s_win_title   = p.cstr("AArch64 Pure Machine-Code Web Browser")
     s_home_url    = p.cstr("about:home")
-    s_home_html   = p.cstr(
+    _home_html_raw = (
         "<!doctype html><html><head><title>AArch64 Machine-Code Browser Home</title>"
         "<style>"
         ".hero{background:#1e293b;border:2px solid #38bdf8;padding:18px;margin:12px;width:1180px}"
@@ -71,7 +72,7 @@ def emit_x11(p: Program) -> None:
         "</style></head><body>"
         "<div class='hero'>"
         "<h1>AArch64 Pure Machine-Code Web Browser</h1>"
-        "<p>Standalone static ELF64 built directly from raw 32-bit ARMv8-A instructions — ZERO libc, ZERO OpenSSL, ZERO libpng/zlib, ZERO Xlib/GTK/SDL!</p>"
+        "<p>Standalone static ELF64 from raw 32-bit ARMv8-A machine code — ZERO libc, OpenSSL, libjpeg/png/zlib, or Xlib/GTK/SDL!</p>"
         "<form action='https://en.wikipedia.org/w/index.php'>"
         "<input type='text' name='search' placeholder='Search Wikipedia live (TLS 1.3)...'>"
         "<input type='submit' value='Search'>"
@@ -83,32 +84,37 @@ def emit_x11(p: Program) -> None:
         "<li><a href='https://en.wikipedia.org/wiki/AArch64#bodyContent'>Wikipedia: AArch64</a></li>"
         "<li><a href='https://lite.cnn.com'>CNN Lite News</a></li>"
         "<li><a href='https://lite.duckduckgo.com/lite/'>DuckDuckGo Search (POST)</a></li>"
+        "<li><a href='https://text.npr.org'>NPR Text News</a></li>"
         "<li><a href='https://lobste.rs'>Lobsters Tech</a></li>"
         "<li><a href='https://example.com'>Example Domain</a></li>"
         "</ul></div>"
         "<div class='col'><h2>Classic Web &amp; HTTP</h2><ul>"
         "<li><a href='http://info.cern.ch/'>CERN First Website</a></li>"
         "<li><a href='http://info.cern.ch/hypertext/WWW/TheProject.html'>1991 WWW Project</a></li>"
+        "<li><a href='https://www.gnu.org'>GNU Project (JPEG+PNG)</a></li>"
         "<li><a href='http://example.com'>HTTP Example</a></li>"
         "</ul></div>"
         "<div class='col'><h2>Engine Controls</h2><ul>"
-        "<li><b>Click</b> any blue link</li>"
+        "<li><b>Click</b> any blue link or TLS badge</li>"
         "<li><b>Arrows / Wheel</b> scroll</li>"
-        "<li><b>l</b> focus URL bar</li>"
-        "<li><b>/ / n</b> find in page</li>"
-        "<li><b>u</b> view HTML source</li>"
+        "<li><b>l / Ctrl+L</b> URL bar (<b>Ctrl+U</b> clear)</li>"
+        "<li><b>/ / Ctrl+F / n</b> find in page</li>"
+        "<li><b>u</b> view HTML source · <b>c</b> TLS cert</li>"
         "<li><b>&lt; / &gt; / R</b> history &amp; reload</li>"
-        "<li><b>q / Esc</b> exit cleanly</li>"
+        "<li><b>q</b> exit cleanly</li>"
         "</ul></div>"
         "</div>"
         "<div class='js'><h2>Live Pure AArch64 JavaScript VM</h2>"
         "<script>"
         "function fact(n){if(n<=1){return 1;}return n*fact(n-1);}"
         "var s=0; for(var i=1;i<=64;i++){s+=i;}"
-        "document.write('<p>Pure ARMv8-A JS runtime active! Recursive <code>fact(6) = '+fact(6)+'</code> | Loop <code>Sum(1..64) = '+s+'</code> | TLS 1.3 + X.509 + GZIP + PNG/BMP + Flexbox + X11 wire protocol all running natively in &lt;64 KB.</p>');"
+        "document.write('<p>Pure ARMv8-A JS runtime active! Recursive <code>fact(6) = '+fact(6)+'</code> | Loop <code>Sum(1..64) = '+s+'</code> | TLS 1.3 + X.509 + GZIP + JPEG/PNG/BMP + Tables + Flexbox + X11 wire protocol all running natively in &lt;64 KB.</p>');"
         "</script></div>"
         "</body></html>"
-    )
+    ).encode("utf-8")
+    _comp = zlib.compressobj(level=9, method=zlib.DEFLATED, wbits=-15)
+    home_html_z = _comp.compress(_home_html_raw) + _comp.flush()
+    lbl_home_z  = p.rodata(home_html_z, align=4, name="about_home_deflate", dedup=False)
     s_cert_hdr    = p.cstr("<style>h1{color:#34d399}</style><h1>TLS 1.3 &amp; X.509 Certificate Inspector</h1><pre>")
     s_cert_ftr    = p.cstr("</pre><p>Press <b>r</b> to return.</p>")
     s_err_html_1  = p.cstr(
@@ -159,16 +165,20 @@ def emit_x11(p: Program) -> None:
         p.str(XZR, STATE, ST_FIND_LEN)
         p.mov_imm(X0, -1); p.str(X0, STATE, ST_INP_FOCUS)
 
-        # Built-in `about:home` interactive start page (zero network round-trip!)
+        # Built-in `about:home` interactive start page (inflated live by pure AArch64 deflate_inflate!)
         p.mov(X0, X21); p.adr(X1, s_home_url); p.bl("strcmp")
         p.cbnz(X0, ".net_go")
         p.ldr(X0, STATE, ST_PTR_URL); p.adr(X1, s_home_url); p.bl("strcpy_end")
         p.mov_imm(X0, 2); p.str(X0, STATE, ST_URL_SCHEME)
+        p.str(XZR, STATE, ST_IS_HTTPS)
+        p.str(XZR, STATE, ST_HTTP_GZIP)
         p.ldr(X20, STATE, ST_PTR_HTTP_BODY)
-        p.mov(X0, X20); p.adr(X1, s_home_html); p.bl("strcpy_end")
-        p.sub(X1, X0, X20)
+        p.adr(X0, lbl_home_z); p.mov_imm(X1, len(home_html_z))
+        p.mov(X2, X20); p.mov_imm(X3, 8192); p.bl("deflate_inflate")
+        p.cmp_imm(X0, 0); p.csel(X0, XZR, X0, "lt")
+        p.strb_reg(WZR, X20, X0)
         p.str(X20, STATE, ST_HTTP_BODY_PTR)
-        p.str(X1, STATE, ST_HTTP_BODY_LEN)
+        p.str(X0, STATE, ST_HTTP_BODY_LEN)
         p.str(XZR, STATE, ST_CONTENT_TYPE)
         p.mov_imm(X0, 200); p.str(X0, STATE, ST_HTTP_STATUS)
         p.str(XZR, STATE, ST_LOAD_MS)

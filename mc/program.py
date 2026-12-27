@@ -700,11 +700,17 @@ class Program:
         save_bytes = pair_count * 16
         local_aligned = (stack_bytes + 15) & ~15
         total = save_bytes + local_aligned
-        if total <= 512:
-            # Allocate frame + save FP, LR at top or bottom
+        if total <= 504 and local_aligned == 0:
+            # Compact zero-local prologue: single pre-indexed stp FP/LR!
+            self.stp_pre(FP, LR, SP, -total)
+            off = 16
+            for i in range(0, len(regs), 2):
+                self.stp(regs[i], regs[i + 1], SP, off)
+                off += 16
+        elif total <= 512:
+            # Allocate frame + save FP, LR (FP unused within small frames)
             self.sub_imm(SP, SP, total)
             self.stp(FP, LR, SP, local_aligned)
-            self.add_imm(FP, SP, local_aligned)
             off = local_aligned + 16
             for i in range(0, len(regs), 2):
                 self.stp(regs[i], regs[i + 1], SP, off)
@@ -731,7 +737,17 @@ class Program:
         save_bytes = pair_count * 16
         local_aligned = (stack_bytes + 15) & ~15
         total = save_bytes + local_aligned
-        if total <= 512:
+        if total <= 504 and local_aligned == 0:
+            off = 16
+            for i in range(0, len(regs), 2):
+                r1, r2 = regs[i], regs[i + 1]
+                if r2 is XZR:
+                    self.ldr(r1, SP, off)
+                else:
+                    self.ldp(r1, r2, SP, off)
+                off += 16
+            self.ldp_post(FP, LR, SP, total)
+        elif total <= 512:
             off = local_aligned + 16
             for i in range(0, len(regs), 2):
                 r1, r2 = regs[i], regs[i + 1]
@@ -810,10 +826,9 @@ class Program:
         if include_sections and include_symbols:
             symbols = []
             for name, start, end in self.functions:
-                symbols.append((name, text_vaddr + start, end - start, 1, True))
-            for name, off in self.rodata_labels.items():
-                if not name.startswith("__ro_"):
-                    symbols.append((name, rodata_vaddr + off, self.rodata_sizes[name], 2, False))
+                # Emit all public API symbols + `_start` (omit private `_*` helpers & rodata objs to save >2.6 KB!)
+                if name == "_start" or not name.startswith("_"):
+                    symbols.append((name, text_vaddr + start, end - start, 1, True))
 
         elf, info = build_elf64(
             text_bytes=text_bytes,
